@@ -1,0 +1,279 @@
+﻿ID,Note,Amount,Category,Account,Currency,Date,Event,Exclude Report
+1,Bayar wa apluk,-300000,Transfer keluar,Tf Bi Em 15jt,IDR,20/12/2026,,False
+2,Tuku wedus,-3000000,Transfer keluar,Tf Bi Em 15jt,IDR,20/12/2026,,False
+3,,-20000,Operasional,Profit AW Store,IDR,19/12/2026,,False
+4,,-5000,Makanan & Minuman,Profit AW Store,IDR,18/12/2026,,False
+5,,-6000,Makanan & Minuman,Profit AW Store,IDR,18/12/2026,,False
+6,,60000,Pemasukan Penjualan,Profit AW Store,IDR,18/12/2026,,False
+7,Tf bsi abi,-3500000,Transfer keluar,Tf Bi Em 15jt,IDR,18/12/2026,,False
+8,,85000,Pemasukan Penjualan,Profit AW Store,IDR,17/12/2026,,False
+9,Tf mng adul kholiq,-10000000,Transfer keluar,Tf Bi Em 15jt,IDR,17/12/2026,,False
+10,,225000,Donatur,Mba Mu,IDR,17/12/2026,,False
+11,Tf iyan,-500000,Transfer keluar,Tf Bi Em 15jt,IDR,16/12/2026,,False
+12,Tf wawi,20000000,Donatur,Tf Bi Em 15jt,IDR,16/12/2026,,False
+13,Sesuaikan saldo,225000,Pemasukan lainnya,Mba Mu,IDR,11/12/2026,,False
+14,Bayar pegadaian,-400000,Investasi,Tf Bi Em 15jt,IDR,04/12/2026,,False
+15,,10000,Pemasukan Penjualan,Profit AW Store,IDR,03/12/2026,,False
+16,,5000,Pemasukan Penjualan,Profit AW Store,IDR,03/12/2026,,False
+17,,100000,Donatur,Kas MTUQ,IDR,01/12/2026,,False
+18,Tf setiawati,-8000000,Hadiah & Donasi,Tf Bi Em 15jt,IDR,29/11/2026,,False
+19,,-18000,Piutang,Kas AW Store,IDR,28/11/2026,,True
+20,,-105000,Piutang,Kas AW Store,IDR,28/11/2026,,True
+21,Bi erti oma tf,-3000000,Hadiah & Donasi,Tf Bi Em 15jt,IDR,28/11/2026,,False
+22,TF Mng adul,11000000,Donatur,Tf Bi Em 15jt,IDR,28/11/2026,,False
+23,,-24000,Tagihan listrik,Kas MTUQ,IDR,24/11/2026,,False
+24,Bank umi,-4300000,Hadiah & Donasi,Tf Bi Em 15jt,IDR,24/11/2026,,False
+25,Abi bank,-7000000,Hadiah & Donasi,Tf Bi Em 15jt,IDR,24/11/2026,,False
+26,Sesuaikan saldo,15000000,Pemasukan lainnya,Tf Bi Em 15jt,IDR,24/11/2026,,False
+27,Sesuaikan saldo,100000,Pemasukan lainnya,Uang Pribadi,IDR,23/11/2026,,False
+28,Sesuaikan saldo,-97000,Pengeluaran lainnya,Profit AW Store,IDR,23/11/2026,,False
+29,Sesuaikan saldo,-150000,Pengeluaran lainnya,Dana Darurat AW Store,IDR,23/11/2026,,False
+30,Abi ktp iyan,-225000,Tagihan Lainnya,Kas AW Store,IDR,23/11/2026,,False
+31,Es,-4000,Pengeluaran lainnya,Kas AW Store,IDR,23/11/2026,,False
+32,Kipas cpu,-32000,Pengeluaran lainnya,Kas AW Store,IDR,23/11/2026,,False
+33,Sesuaikan saldo,976000,Pemasukan lainnya,Kas AW Store,IDR,23/11/2026,,False
+34,Yogurt,-80000,Stok Toko,Kas AW Store,IDR,23/11/2026,,False
+35,Sesuaikan saldo,-197000,Pengeluaran lainnya,Seabank Iyan,IDR,23/11/2026,,False
+36,Byar ktp iyan,-225000,Hadiah & Donasi,Abi,IDR,23/11/2026,,False
+37,,-100000,Hadiah & Donasi,Abi,IDR,22/11/2026,,False
+38,,-200000,Hadiah & Donasi,Abi,IDR,22/11/2026,,False
+39,,-50000,Hadiah & Donasi,Abi,IDR,22/11/2026,,False
+40,,-105000,Piutang,Kas AW Store,IDR,19/11/2026,,True
+41,,-24000,Piutang,Kas AW Store,IDR,19/11/2026,,True
+42,,33000,Penagihan Utang,Kas AW Store,IDR,19/11/2026,,True
+43,,54000,Penagihan Utang,Kas AW Store,IDR,19/11/2026,,True
+44,,13000,Penagihan Utang,Kas AW Store,IDR,19/11/2026,,True
+45,,53000,Penagihan Utang,Kas AW Store,IDR,19/11/2026,,True
+46,,15000,Penagihan Utang,Kas AW Store,IDR,19/11/2026,,True
+47,,16000,Penagihan Utang,Kas AW Store,IDR,19/11/2026,,True
+48,,12000,Penagihan Utang,Kas AW Store,IDR,19/11/2026,,True
+49,,-50000,Tagihan listrik,Kas AW Store,IDR,17/11/2026,,False
+50,Umi,-50000,Hadiah & Donasi,Kas AW Store,IDR,17/11/2026,,False
+51,,-54000,Piutang,Kas AW Store,IDR,17/11/2026,,True
+52,,-13000,Piutang,Kas AW Store,IDR,16/11/2026,,True
+53,,-16000,Piutang,Kas AW Store,IDR,15/11/2026,,True
+54,Sesuaikan saldo,-1592000,Transfer keluar,Kas AW Store,IDR,14/11/2026,,True
+55,,-33000,Piutang,Kas AW Store,IDR,14/11/2026,,True
+56,,-15000,Piutang,Kas AW Store,IDR,14/11/2026,,True
+57,,-12000,Piutang,Kas AW Store,IDR,14/11/2026,,True
+58,,200000,Hutang,Kas AW Store,IDR,14/11/2026,,True
+59,,-53000,Piutang,Kas AW Store,IDR,13/11/2026,,True
+60,Pembayaran diterima dari Rayaa,12000,Penagihan Utang,Kas AW Store,IDR,13/11/2026,,True
+61,Pembayaran diterima dari ilham blukbuk,13000,Penagihan Utang,Kas AW Store,IDR,13/11/2026,,True
+62,Pembayaran diterima dari Mba Maya Baru,18000,Penagihan Utang,Kas AW Store,IDR,13/11/2026,,True
+63,Pembayaran diterima dari Mang Ojos,54000,Penagihan Utang,Kas AW Store,IDR,13/11/2026,,True
+64,Pembayaran diterima dari RT Sunadi/Komandan,300000,Penagihan Utang,Kas AW Store,IDR,13/11/2026,,True
+65,Nggo bayar mng pung kro ngelanjutnang lesbrok,-400000,Hadiah & Donasi,Abi,IDR,12/11/2026,,False
+66,Tuku semen 2 esuk,-250000,Hadiah & Donasi,Abi,IDR,10/11/2026,,False
+67,Tuku semen pertama,-200000,Hadiah & Donasi,Abi,IDR,10/11/2026,,False
+68,Sawah,-1000000,Hadiah & Donasi,Abi,IDR,09/11/2026,,False
+69,Bayar sawah abah narto,-3000000,Hadiah & Donasi,Abi,IDR,05/11/2026,,False
+70,Pas ning toko jukut,-1000000,Hadiah & Donasi,Abi,IDR,05/11/2026,,False
+71,Rekening hj abi,-15000000,Hadiah & Donasi,Abi,IDR,05/11/2026,,False
+72,Abi pas nggo manasik,-1500000,Hadiah & Donasi,Abi,IDR,05/11/2026,,False
+73,Bayar pegadaian,-400000,Hadiah & Donasi,Abi,IDR,04/11/2026,,False
+74,Alul,100000,Donatur,Kas MTUQ,IDR,02/11/2026,,False
+75,Sing mba lastri,273500,Donatur,Kas MTUQ,IDR,02/11/2026,,False
+76,Gopur,-100000,Hadiah & Donasi,Abi,IDR,01/11/2026,,False
+77,,15000000,Pemasukan lainnya,Abi,IDR,01/11/2026,,False
+78,Tf iyan,-1000000,Hadiah & Donasi,Abi,IDR,31/10/2026,,False
+79,Tf mng adul,-1000000,Hadiah & Donasi,Abi,IDR,28/10/2026,,False
+80,Gopur,-200000,Hadiah & Donasi,Abi,IDR,27/10/2026,,False
+81,,10000000,Pemasukan lainnya,Abi,IDR,26/10/2026,,False
+82,Duit mba nini karo mba mu pas bulan mau,920000,Transfer masuk,Abi,IDR,24/10/2026,,False
+83,Mang nandar,200000,Donatur,Duit Donasi Madrasa,IDR,23/10/2026,,False
+84,Di jukut pas haduian di nakaken,-750000,Hadiah & Donasi,Duit Donasi Madrasa,IDR,22/10/2026,,False
+85,Abi,200000,Donatur,Duit Donasi Madrasa,IDR,22/10/2026,,False
+86,Susi,50000,Donatur,Duit Donasi Madrasa,IDR,22/10/2026,,False
+87,Bi mus,200000,Donatur,Duit Donasi Madrasa,IDR,16/10/2026,,False
+88,Bi Maya,100000,Donatur,Duit Donasi Madrasa,IDR,16/10/2026,,False
+89,Faisal Yahya,100000,Donatur,Duit Donasi Madrasa,IDR,15/10/2026,,False
+90,Mba jazil dana,100000,Donatur,Duit Donasi Madrasa,IDR,14/10/2026,,False
+91,Mng dayat kess,100000,Donatur,Duit Donasi Madrasa,IDR,14/10/2026,,False
+92,Alul dana,50000,Donatur,Duit Donasi Madrasa,IDR,14/10/2026,,False
+93,Berssi odon2 mng apip,-200000,Perawatan Kendaraan,Kas MTUQ,IDR,13/10/2026,,False
+94,Pajak tanah,-60000,Bayar Bunga,Kas MTUQ,IDR,30/09/2026,,False
+95,Beneri odong² mang rokman,-300000,Perawatan Kendaraan,Kas MTUQ,IDR,15/09/2026,,False
+96,Celengan besar kertas uangnya,193000,Pemasukan lainnya,Kas MTUQ,IDR,15/09/2026,,False
+97,Bongkar celengan besar recehan,140500,Pemasukan lainnya,Kas MTUQ,IDR,15/09/2026,,False
+98,Masuk nabung,1000000,Donatur,Tabungan Qurban Sapi 2027,IDR,14/09/2026,,False
+99,Umi sangu,-200000,Keperluan Pribadii,Kas AW Store,IDR,02/09/2026,,False
+100,,-13000,Piutang,Kas AW Store,IDR,01/09/2026,,True
+101,,105000,Penagihan Utang,Kas AW Store,IDR,01/09/2026,,True
+102,,15000,Penagihan Utang,Kas AW Store,IDR,01/09/2026,,True
+103,,100000,Donatur,Kas MTUQ,IDR,30/08/2026,,False
+104,,-105000,Piutang,Kas AW Store,IDR,29/08/2026,,True
+105,,-54000,Piutang,Kas AW Store,IDR,29/08/2026,,True
+106,Listrik,-24000,Tagihan listrik,Kas MTUQ,IDR,28/08/2026,,False
+107,,-15000,Piutang,Kas AW Store,IDR,26/08/2026,,True
+108,Duit abi Nggo ning Umi tagihan bang,-500000,Keperluan Pribadii,Kas AW Store,IDR,26/08/2026,,False
+109,,-12000,Piutang,Kas AW Store,IDR,23/08/2026,,True
+110,,-18000,Piutang,Kas AW Store,IDR,23/08/2026,,True
+111,,105000,Penagihan Utang,Kas AW Store,IDR,23/08/2026,,True
+112,,105000,Penagihan Utang,Kas AW Store,IDR,23/08/2026,,True
+113,,24000,Penagihan Utang,Kas AW Store,IDR,23/08/2026,,True
+114,,54000,Penagihan Utang,Kas AW Store,IDR,23/08/2026,,True
+115,,1325000,Pemasukan Penjualan,Kas AW Store,IDR,23/08/2026,,False
+116,,-300000,Piutang,Kas AW Store,IDR,18/08/2026,,True
+117,,-24000,Piutang,Kas AW Store,IDR,18/08/2026,,True
+118,Hp,-104000,Sparepart HP,Kas AW Store,IDR,16/08/2026,,False
+119,,-15000,Bensin,Kas AW Store,IDR,16/08/2026,,False
+120,Pita & stiker lomba,-28000,Modal Pesenan,Kas AW Store,IDR,16/08/2026,,False
+121,Tagihan seabank,-374000,Pembayaran kembali,Kas AW Store,IDR,15/08/2026,,True
+122,Tagihan kredivo,-1155000,Bayar Bunga,Kas AW Store,IDR,15/08/2026,,False
+123,,-105000,Piutang,Kas AW Store,IDR,14/08/2026,,True
+124,,-548000,Stok Toko,Kas AW Store,IDR,14/08/2026,,False
+125,,-105000,Stok Toko,Kas AW Store,IDR,13/08/2026,,False
+126,Bunga rs,-560000,Hadiah & Donasi,Seabank Iyan,IDR,13/08/2026,,False
+127,,172000,Pemasukan lainnya,Seabank Iyan,IDR,13/08/2026,,False
+128,,-105000,Piutang,Kas AW Store,IDR,10/08/2026,,True
+129,,24000,Penagihan Utang,Kas AW Store,IDR,10/08/2026,,True
+130,,24000,Penagihan Utang,Kas AW Store,IDR,10/08/2026,,True
+131,,53000,Penagihan Utang,Kas AW Store,IDR,10/08/2026,,True
+132,,-15000,Keperluan Pribadii,Kas AW Store,IDR,09/08/2026,,False
+133,Mng malkan tf mba nini,100000,Donatur,Kas MTUQ,IDR,08/08/2026,,False
+134,,1013000,Pemasukan Penjualan,Kas AW Store,IDR,08/08/2026,,False
+135,,-24000,Piutang,Kas AW Store,IDR,06/08/2026,,True
+136,,-24000,Piutang,Kas AW Store,IDR,06/08/2026,,True
+137,,-54000,Piutang,Kas AW Store,IDR,06/08/2026,,True
+138,,2000000,Hutang,Kas AW Store,IDR,06/08/2026,,True
+139,Pembayaran diterima dari mide,54000,Penagihan Utang,Kas AW Store,IDR,06/08/2026,,True
+140,,-54000,Piutang,Kas AW Store,IDR,04/08/2026,,True
+141,,17000,Penagihan Utang,Kas AW Store,IDR,04/08/2026,,True
+142,,24000,Penagihan Utang,Kas AW Store,IDR,04/08/2026,,True
+143,,-17000,Piutang,Kas AW Store,IDR,03/08/2026,,True
+144,Cod burhan,30000,Pemasukan lainnya,Kas AW Store,IDR,03/08/2026,,False
+145,,-18000,Stok Toko,Kas AW Store,IDR,03/08/2026,,False
+146,Tinta printer,-50000,Operasional,Kas AW Store,IDR,03/08/2026,,False
+147,Nggo bayar abi mang diut,-50000,Keperluan Pribadii,Dana Darurat AW Store,IDR,03/08/2026,,False
+148,Wifi,-150000,Tagihan internet,Kas AW Store,IDR,02/08/2026,,False
+149,Ngga tau belum tau kemana,-374000,Transfer keluar,Kas AW Store,IDR,02/08/2026,,False
+150,Rokok mang dayat ngecat pas ngapem sayap,-18000,Makanan & Minuman,Kas MTUQ,IDR,31/07/2026,,False
+151,,-80000,Stok Toko,Kas AW Store,IDR,31/07/2026,,False
+152,Eskrim,-341000,Stok Toko,Kas AW Store,IDR,31/07/2026,,False
+153,,541900,Pemasukan Penjualan,Kas AW Store,IDR,31/07/2026,,False
+154,,-24000,Piutang,Kas AW Store,IDR,29/07/2026,,True
+155,,15000,Penagihan Utang,Kas AW Store,IDR,29/07/2026,,True
+156,,-53000,Piutang,Kas AW Store,IDR,27/07/2026,,True
+157,,130000,Pemasukan Penjualan,Kas AW Store,IDR,27/07/2026,,False
+158,,-1100000,Pembayaran kembali,Kas AW Store,IDR,26/07/2026,,True
+159,Pembayaran diterima dari wati efendi,4000,Penagihan Utang,Kas AW Store,IDR,26/07/2026,,True
+160,,6000,Penagihan Utang,Kas AW Store,IDR,26/07/2026,,True
+161,Dipai nfgo op jual hp,100000,Pemasukan lainnya,Kas AW Store,IDR,26/07/2026,,False
+162,Servis hp mimi nung,150000,Pemasukan Penjualan,Kas AW Store,IDR,26/07/2026,,False
+163,,-4000,Piutang,Kas AW Store,IDR,25/07/2026,,True
+164,,-15000,Piutang,Kas AW Store,IDR,25/07/2026,,True
+165,,13000,Penagihan Utang,Kas AW Store,IDR,25/07/2026,,True
+166,,24000,Penagihan Utang,Kas AW Store,IDR,25/07/2026,,True
+167,,16000,Penagihan Utang,Kas AW Store,IDR,25/07/2026,,True
+168,,1000000,Hutang,Tabungan Qurban Sapi 2027,IDR,25/07/2026,,True
+169,,-6000,Piutang,Kas AW Store,IDR,24/07/2026,,True
+170,,-16000,Piutang,Kas AW Store,IDR,24/07/2026,,True
+171,Pembayaran diterima dari parid,6000,Penagihan Utang,Kas AW Store,IDR,24/07/2026,,True
+172,Nggo ngapem,-300000,Makanan & Minuman,Kas MTUQ,IDR,24/07/2026,,False
+173,,-405000,Stok Toko,Kas AW Store,IDR,24/07/2026,,False
+174,,732000,Pemasukan Penjualan,Kas AW Store,IDR,24/07/2026,,False
+175,,-24000,Piutang,Kas AW Store,IDR,23/07/2026,,True
+176,,-438000,Stok Toko,Kas AW Store,IDR,23/07/2026,,False
+177,,12000,Penagihan Utang,Kas AW Store,IDR,20/07/2026,,True
+178,,-6000,Piutang,Kas AW Store,IDR,19/07/2026,,True
+179,,-131000,Stok Toko,Kas AW Store,IDR,19/07/2026,,False
+180,,-6000,Piutang,Kas AW Store,IDR,18/07/2026,,True
+181,,-150000,Bayar Bunga,Kas AW Store,IDR,17/07/2026,,False
+182,,-32000,Makanan & Minuman,Uang Pribadi,IDR,16/07/2026,,False
+183,,-17000,Makanan & Minuman,Uang Pribadi,IDR,16/07/2026,,False
+184,,-30000,Pemeriksaan Kesehatan,Uang Pribadi,IDR,16/07/2026,,False
+185,,-5000,Hadiah & Donasi,Uang Pribadi,IDR,16/07/2026,,False
+186,,53000,Penagihan Utang,Kas AW Store,IDR,16/07/2026,,True
+187,Plastik laminating,-85000,Stok Toko,Kas AW Store,IDR,16/07/2026,,False
+188,Kertas hvs a4,-60000,Stok Toko,Kas AW Store,IDR,15/07/2026,,False
+189,,-4000,Makanan & Minuman,Uang Pribadi,IDR,14/07/2026,,False
+190,Lunas untuk tagihan - Kredivo,-1152900,Bayar Bunga,Kas AW Store,IDR,14/07/2026,,False
+191,,-12000,Makanan & Minuman,Uang Pribadi,IDR,13/07/2026,,False
+192,,-5000,Makanan & Minuman,Uang Pribadi,IDR,13/07/2026,,False
+193,Sesuaikan saldo,200000,Pemasukan lainnya,Uang Pribadi,IDR,13/07/2026,,False
+194,Diterima dari Kas AW Store,37000,Transfer masuk,Profit AW Store,IDR,13/07/2026,,True
+195,,140000,Penagihan Utang,Kas AW Store,IDR,13/07/2026,,True
+196,,-27000,Stok Toko,Kas AW Store,IDR,13/07/2026,,False
+197,Es lilin,-80000,Stok Toko,Kas AW Store,IDR,13/07/2026,,False
+198,,62000,Pemasukan Penjualan,Kas AW Store,IDR,13/07/2026,,False
+199,Seblak,-57000,Makanan & Minuman,Uang Pribadi,IDR,12/07/2026,,False
+200,Kirim ke Kas MTUQ,-350000,Transfer keluar,Kas AW Store,IDR,12/07/2026,,False
+201,,-53000,Piutang,Kas AW Store,IDR,12/07/2026,,False
+202,,-13000,Piutang,Kas AW Store,IDR,12/07/2026,,True
+203,Diterima dari Kas MTUQ,350000,Transfer masuk,Kas AW Store,IDR,12/07/2026,,False
+204,Kirim ke Kas AW Store,-350000,Transfer keluar,Kas MTUQ,IDR,12/07/2026,,False
+205,Diterima dari Kas AW Store,350000,Transfer masuk,Kas MTUQ,IDR,12/07/2026,,False
+206,,447000,Pemasukan Penjualan,Kas AW Store,IDR,12/07/2026,,False
+207,,-70000,Baju,Uang Pribadi,IDR,12/07/2026,,False
+208,,-463000,Stok Toko,Kas AW Store,IDR,11/07/2026,,False
+209,,603000,Pemasukan Penjualan,Kas AW Store,IDR,11/07/2026,,False
+210,Mang jali,-13000,Makanan & Minuman,Uang Pribadi,IDR,10/07/2026,,False
+211,Minum cod an indomart,-10000,Makanan & Minuman,Uang Pribadi,IDR,10/07/2026,,False
+212,Mangan pas cod an ning masjid aljabar,-15000,Makanan & Minuman,Uang Pribadi,IDR,10/07/2026,,False
+213,Kuota 7h,-16000,Tagihan internet,Uang Pribadi,IDR,10/07/2026,,False
+214,,-3000,Tagihan internet,Uang Pribadi,IDR,10/07/2026,,False
+215,Mba Lastri hp di dol,1100000,Hutang,Kas AW Store,IDR,10/07/2026,,True
+216,Profit hp mba lastri,130000,Pemasukan lainnya,Kas AW Store,IDR,10/07/2026,,False
+217,Es cream,-276000,Stok Toko,Kas AW Store,IDR,10/07/2026,,False
+218,,-20000,Bensin,Uang Pribadi,IDR,10/07/2026,,False
+219,,141000,Pemasukan Penjualan,Kas AW Store,IDR,10/07/2026,,False
+220,,50000,Pemasukan lainnya,Seabank Iyan,IDR,10/07/2026,,False
+221,,-4000,Makanan & Minuman,Uang Pribadi,IDR,09/07/2026,,False
+222,Listrik,-54000,Tagihan listrik,Kas MTUQ,IDR,09/07/2026,,False
+223,,10000,Transfer masuk,Seabank Iyan,IDR,09/07/2026,,False
+224,Servis hp dimas,20000,Pemasukan Penjualan,Seabank Iyan,IDR,09/07/2026,,False
+225,,40000,Pemasukan Penjualan,Seabank Iyan,IDR,09/07/2026,,False
+226,Servis hp,-220000,Piutang,Kas AW Store,IDR,08/07/2026,,False
+227,,-1000000,Pembayaran kembali,Kas AW Store,IDR,08/07/2026,,False
+228,,80000,Penagihan Utang,Kas AW Store,IDR,08/07/2026,,True
+229,Ngaji kamis,-50000,Makanan & Minuman,Kas MTUQ,IDR,08/07/2026,,False
+230,Susuk belanja majelis,10000,Transfer masuk,Kas MTUQ,IDR,08/07/2026,,False
+231,,-13000,Bensin,Uang Pribadi,IDR,08/07/2026,,False
+232,,342000,Pemasukan Penjualan,Kas AW Store,IDR,08/07/2026,,False
+233,,5000,Pemasukan lainnya,Seabank Iyan,IDR,08/07/2026,,False
+234,,-5000,Makanan & Minuman,Uang Pribadi,IDR,07/07/2026,,False
+235,,-20000,Makanan & Minuman,Uang Pribadi,IDR,07/07/2026,,False
+236,Bayar nakaken mba nini,-2000000,Tagihan Lainnya,Kas AW Store,IDR,07/07/2026,,False
+237,Mng mansur,-122000,Sparepart HP,Kas AW Store,IDR,07/07/2026,,False
+238,Kartu,-75000,Stok Toko,Kas AW Store,IDR,07/07/2026,,False
+239,,237000,Pemasukan Penjualan,Kas AW Store,IDR,07/07/2026,,False
+240,,20000,Pemasukan lainnya,Seabank Iyan,IDR,07/07/2026,,False
+241,Bi suk,-118000,Modal Pesenan,Kas AW Store,IDR,07/07/2026,,False
+242,,-8000,Makanan & Minuman,Uang Pribadi,IDR,06/07/2026,,False
+243,,-3000,Pengeluaran lainnya,Uang Pribadi,IDR,06/07/2026,,False
+244,Mang mis tf,1000000,Hutang,Kas AW Store,IDR,06/07/2026,,True
+245,Botol caigun,-25500,Stok Toko,Kas AW Store,IDR,06/07/2026,,False
+246,,317500,Pemasukan Penjualan,Kas AW Store,IDR,06/07/2026,,False
+247,Hp mng mansur,-69000,Modal Pesenan,Kas AW Store,IDR,06/07/2026,,False
+248,Charger bi udo,-48000,Modal Pesenan,Kas AW Store,IDR,06/07/2026,,False
+249,Nakaken abi i,-1000000,Pembayaran kembali,Kas AW Store,IDR,05/07/2026,,True
+250,Mang mis tf abi,1000000,Hutang,Kas AW Store,IDR,05/07/2026,,True
+251,Es panjang,-80000,Stok Toko,Kas AW Store,IDR,05/07/2026,,False
+252,,559000,Pemasukan Penjualan,Kas AW Store,IDR,05/07/2026,,False
+253,,82000,Pemasukan Penjualan,Kas AW Store,IDR,05/07/2026,,False
+254,Mba khotimah dokumen,-130000,Modal Pesenan,Kas AW Store,IDR,05/07/2026,,False
+255,Ning arul,-390000,Piutang,Kas MTUQ,IDR,04/07/2026,,True
+256,Celengan receh e,72000,Pemasukan lainnya,Kas MTUQ,IDR,04/07/2026,,False
+257,Celengan,155000,Pemasukan lainnya,Kas MTUQ,IDR,04/07/2026,,False
+258,Mang malkan tf mba nini,150000,Donatur,Kas MTUQ,IDR,04/07/2026,,False
+259,,-7000,Hadiah & Donasi,Uang Pribadi,IDR,03/07/2026,,False
+260,,-100000,Hadiah & Donasi,Uang Pribadi,IDR,03/07/2026,,False
+261,Minus,-217000,Belanja,Kas AW Store,IDR,03/07/2026,,False
+262,Es krim,-510000,Stok Toko,Kas AW Store,IDR,03/07/2026,,False
+263,,-7000,Bensin,Uang Pribadi,IDR,03/07/2026,,False
+264,,-7000,Pengeluaran lainnya,Uang Pribadi,IDR,02/07/2026,,False
+265,,269000,Pemasukan Penjualan,Kas AW Store,IDR,02/07/2026,,False
+266,Sesuaikan saldo,440000,Pemasukan lainnya,Seabank Iyan,IDR,02/07/2026,,False
+267,,-5000,Makanan & Minuman,Uang Pribadi,IDR,01/07/2026,,False
+268,Mi ayam,-12000,Makanan & Minuman,Uang Pribadi,IDR,01/07/2026,,False
+269,,200000,Gaji,Uang Pribadi,IDR,01/07/2026,,False
+270,Sesuaikan saldo,1213000,Pemasukan lainnya,Kas AW Store,IDR,01/07/2026,,False
+271,Sesuaikan saldo,390000,Pemasukan lainnya,Kas MTUQ,IDR,01/07/2026,,False
+272,Nggo tuku hp mba nini,2000000,Donatur,Kas AW Store,IDR,01/07/2026,,False
+273,,100000,Donatur,Kas MTUQ,IDR,01/07/2026,,False
+274,,-5000,Sparepart HP,Kas AW Store,IDR,01/07/2026,,False
+275,,-475000,Stok Toko,Kas AW Store,IDR,01/07/2026,,False
+276,,414000,Pemasukan Penjualan,Kas AW Store,IDR,01/07/2026,,False
+277,Sesuaikan saldo,60000,Pemasukan lainnya,Profit AW Store,IDR,30/06/2026,,False
+278,Sesuaikan saldo,200000,Pemasukan lainnya,Dana Darurat AW Store,IDR,30/06/2026,,False
