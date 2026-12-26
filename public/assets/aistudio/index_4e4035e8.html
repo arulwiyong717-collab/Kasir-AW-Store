@@ -6526,6 +6526,460 @@ function QuickPiutangModal({ list, customers, loading, onPayGrouped, onOpenCatat
   );
 }
 
+// =============================================================================
+// Foto AI (Single-Shot Multi-Item Product Scanner) — kirim 1 foto meja kasir ke
+// endpoint server aman `/api/scan-products` (Gemini Vision) lalu tampilkan daftar
+// konfirmasi jumlah & centang sebelum dimasukkan ke keranjang Kasir.
+// =============================================================================
+function compactCatalogForAi(products) {
+  const out = [];
+  for (const p of Array.isArray(products) ? products : []) {
+    if (!p || !p.id || !p.name) continue;
+    if (p.jenisSaldo === "topup" || p.jenisSaldo === "tariktunai" || p.isTarikTunai) continue;
+    const item = { id: String(p.id).trim(), name: String(p.name).trim().slice(0, 80) };
+    if (p.category) item.category = String(p.category).trim().slice(0, 40);
+    if (Number.isFinite(Number(p.price)) && Number(p.price) > 0) item.price = Math.round(Number(p.price));
+    out.push(item);
+    if (out.length >= 1000) break;
+  }
+  return out;
+}
+
+function aiScanNormConf(val) {
+  const c = String(val || "").toLowerCase().trim();
+  if (c === "tinggi" || c === "high") return "tinggi";
+  if (c === "rendah" || c === "low") return "rendah";
+  return "sedang";
+}
+
+function aiScanConfRank(c) {
+  return c === "rendah" ? 0 : c === "sedang" ? 1 : 2;
+}
+
+function normalizeAiScanDetections(rawItems, products) {
+  const byId = new Map();
+  const byName = new Map();
+  for (const p of Array.isArray(products) ? products : []) {
+    if (!p || !p.id || !p.name) continue;
+    byId.set(String(p.id), p);
+    const key = String(p.name).trim().toLowerCase();
+    if (key && !byName.has(key)) byName.set(key, p);
+  }
+  const merged = new Map();
+  for (const raw of Array.isArray(rawItems) ? rawItems : []) {
+    if (!raw || typeof raw !== "object") continue;
+    const prod = (raw.productId && byId.get(String(raw.productId))) || (raw.name && byName.get(String(raw.name).trim().toLowerCase())) || null;
+    if (!prod) continue;
+    const qty = Math.min(99, Math.max(1, Math.round(Number(raw.qty) || 1)));
+    const conf = aiScanNormConf(raw.confidence);
+    const note = String(raw.note || "").trim().slice(0, 100);
+    const existing = merged.get(prod.id);
+    if (existing) {
+      existing.qty = Math.min(99, existing.qty + qty);
+      if (aiScanConfRank(conf) < aiScanConfRank(existing.confidence)) {
+        existing.confidence = conf;
+        existing.checked = conf !== "rendah";
+      }
+      if (note && !existing.note) existing.note = note;
+    } else {
+      merged.set(prod.id, {
+        productId: prod.id,
+        name: prod.name,
+        price: Math.max(0, Math.round(Number(prod.price) || 0)),
+        category: String(prod.category || ""),
+        qty,
+        confidence: conf,
+        note,
+        checked: conf !== "rendah",
+      });
+    }
+  }
+  return Array.from(merged.values());
+}
+
+function normalizeAiUnmatched(rawUnmatched) {
+  const out = [];
+  for (const item of Array.isArray(rawUnmatched) ? rawUnmatched : []) {
+    if (!item || typeof item !== "object") continue;
+    const label = String(item.label || "").trim().slice(0, 80);
+    if (!label) continue;
+    out.push({ label, qty: Math.min(99, Math.max(1, Math.round(Number(item.qty) || 1))) });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function aiCompressSourceToJpeg(source, srcW, srcH, maxWidth = 1280, quality = 0.82) {
+  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+  const w = Math.max(1, Math.round(srcW * scale));
+  const hPx = Math.max(1, Math.round(srcH * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = hPx;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, w, hPx);
+  ctx.drawImage(source, 0, 0, w, hPx);
+  const dataUrl = canvas.toDataURL("image/jpeg", quality);
+  const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
+  return { dataUrl, base64, mimeType: "image/jpeg" };
+}
+
+function FotoAiScanModal({ products, photos, onAddBulk, onClose }) {
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const [phase, setPhase] = useState("camera"); // "camera" | "analyzing" | "review" | "error"
+  const [camError, setCamError] = useState("");
+  const [camReady, setCamReady] = useState(false);
+  const [snapshotUrl, setSnapshotUrl] = useState("");
+  const [showZoom, setShowZoom] = useState(false);
+  const [detections, setDetections] = useState([]);
+  const [unmatched, setUnmatched] = useState([]);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [addSearch, setAddSearch] = useState("");
+
+  const stopCamera = useCallback(() => {
+    const s = streamRef.current;
+    if (s) {
+      try { s.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      streamRef.current = null;
+    }
+    if (videoRef.current) {
+      try { videoRef.current.srcObject = null; } catch (e) {}
+    }
+    setCamReady(false);
+  }, []);
+
+  const startCamera = useCallback(async () => {
+    stopCamera();
+    setCamError("");
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setCamError("Browser ini tidak mendukung preview kamera langsung. Gunakan tombol Ambil Foto / Galeri di bawah.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play().catch(() => {});
+      }
+      setCamReady(true);
+    } catch (e) {
+      setCamError("Izin kamera belum aktif atau kamera tidak ditemukan. Gunakan tombol Ambil Foto / Galeri di bawah.");
+    }
+  }, [stopCamera]);
+
+  useEffect(() => {
+    if (phase === "camera") startCamera();
+    return () => stopCamera();
+  }, [phase, startCamera, stopCamera]);
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") { stopCamera(); onClose(); } };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose, stopCamera]);
+
+  const analyzeImage = async (imgData) => {
+    stopCamera();
+    setSnapshotUrl(imgData.dataUrl);
+    setErrorMsg("");
+    setDetections([]);
+    setUnmatched([]);
+    setPhase("analyzing");
+
+    const catalog = compactCatalogForAi(products);
+    if (catalog.length === 0) {
+      setErrorMsg("Belum ada produk fisik di katalog toko untuk dicocokkan.");
+      setPhase("error");
+      return;
+    }
+
+    const endpoint = (typeof window !== "undefined" && window.__AI_SCAN_ENDPOINT__) || "/api/scan-products";
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageBase64: imgData.base64,
+          mimeType: imgData.mimeType,
+          catalog,
+        }),
+      });
+      const contentType = String(resp.headers.get("content-type") || "");
+      if (resp.status === 404 || (!contentType.includes("application/json") && !resp.ok)) {
+        setErrorMsg("Fitur Foto AI butuh server aktif dan belum tersedia langsung di GitHub Pages statis. Anda bisa memakainya langsung lewat tautan aplikasi AI Studio yang memiliki server.");
+        setPhase("error");
+        return;
+      }
+      let json = {};
+      try { json = await resp.json(); } catch (e) { json = {}; }
+      if (!resp.ok) {
+        setErrorMsg(json.error || `Gagal memindai foto (kode ${resp.status}). Coba ulangi lagi.`);
+        setPhase("error");
+        return;
+      }
+      const normItems = normalizeAiScanDetections(json.items || [], products);
+      const normUnmatched = normalizeAiUnmatched(json.unmatched || []);
+      setDetections(normItems);
+      setUnmatched(normUnmatched);
+      setPhase("review");
+    } catch (e) {
+      setErrorMsg("Tidak dapat terhubung ke server AI. Pastikan koneksi internet stabil dan buka aplikasi lewat tautan server yang mendukung Foto AI.");
+      setPhase("error");
+    }
+  };
+
+  const handleCaptureVideo = () => {
+    const v = videoRef.current;
+    if (!v || !v.videoWidth || !v.videoHeight) return;
+    const compressed = aiCompressSourceToJpeg(v, v.videoWidth, v.videoHeight);
+    analyzeImage(compressed);
+  };
+
+  const handlePickFile = (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const compressed = aiCompressSourceToJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
+        analyzeImage(compressed);
+      };
+      img.onerror = () => {
+        setErrorMsg("File gambar tidak dapat dibaca. Coba ambil foto ulang.");
+        setPhase("error");
+      };
+      img.src = String(reader.result || "");
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const toggleItem = (productId) => {
+    setDetections((prev) => prev.map((it) => it.productId === productId ? { ...it, checked: !it.checked } : it));
+  };
+  const stepQty = (productId, delta) => {
+    setDetections((prev) => prev.map((it) => {
+      if (it.productId !== productId) return it;
+      const nextQty = Math.min(99, Math.max(1, it.qty + delta));
+      return { ...it, qty: nextQty, checked: true };
+    }));
+  };
+  const addManualFromSearch = (prod) => {
+    setDetections((prev) => {
+      const idx = prev.findIndex((x) => x.productId === prod.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], qty: Math.min(99, copy[idx].qty + 1), checked: true };
+        return copy;
+      }
+      return [...prev, {
+        productId: prod.id,
+        name: prod.name,
+        price: Math.max(0, Math.round(Number(prod.price) || 0)),
+        category: String(prod.category || ""),
+        qty: 1,
+        confidence: "tinggi",
+        note: "Ditambahkan manual",
+        checked: true,
+      }];
+    });
+    setAddSearch("");
+  };
+
+  const checkedItems = detections.filter((d) => d.checked && d.qty > 0);
+  const totalCheckedQty = checkedItems.reduce((s, d) => s + d.qty, 0);
+  const totalCheckedRp = checkedItems.reduce((s, d) => s + d.price * d.qty, 0);
+  const manualCandidates = addSearch.trim().length >= 2
+    ? (products || []).filter((p) => p && !p.isTarikTunai && p.jenisSaldo !== "topup" && p.jenisSaldo !== "tariktunai" && String(p.name || "").toLowerCase().includes(addSearch.trim().toLowerCase())).slice(0, 6)
+    : [];
+
+  const handleConfirmAdd = () => {
+    if (checkedItems.length === 0) return;
+    onAddBulk(checkedItems);
+    stopCamera();
+    onClose();
+  };
+
+  const confMeta = (c) => c === "tinggi"
+    ? { label: "Yakin", bg: "#E7F3E8", fg: "#166534", border: COLORS.border }
+    : c === "rendah"
+      ? { label: "Cek ulang", bg: "#FEF3C7", fg: "#92400E", border: "#F59E0B" }
+      : { label: "Cukup yakin", bg: "#E0F2FE", fg: "#075985", border: COLORS.border };
+
+  return h("div", {
+    "data-testid": "foto-ai-modal",
+    style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.68)", zIndex: 62, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 },
+    onClick: (e) => { if (e.target === e.currentTarget) { stopCamera(); onClose(); } },
+  },
+    h("input", { ref: fileInputRef, type: "file", accept: "image/*", capture: "environment", onChange: handlePickFile, style: { display: "none" } }),
+    h("div", { style: { background: "#fff", borderRadius: 14, width: "100%", maxWidth: 480, maxHeight: "90vh", display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 20px 50px rgba(0,0,0,0.3)" } },
+      // Header
+      h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "13px 16px", borderBottom: `1px solid ${COLORS.border}`, flexShrink: 0 } },
+        h("div", { style: { display: "flex", alignItems: "center", gap: 8 } },
+          h("span", { style: { width: 30, height: 30, borderRadius: 8, background: "#EEF2FF", color: "#4338CA", display: "flex", alignItems: "center", justifyContent: "center" } }, h(Icon, { name: "camera", size: 17, color: "#4338CA" })),
+          h("div", null,
+            h("div", { style: { fontWeight: 800, fontSize: 15.5, color: COLORS.ink } }, "Foto Barang (AI)"),
+            h("div", { style: { fontSize: 11, color: COLORS.sub } }, "Jejerkan barang tanpa barcode, jepret 1 kali"),
+          ),
+        ),
+        h("button", { type: "button", onClick: () => { stopCamera(); onClose(); }, "aria-label": "Tutup", style: { background: "none", border: "none", padding: 4, cursor: "pointer", display: "flex" } }, h(Icon, { name: "x", size: 20, color: COLORS.sub })),
+      ),
+
+      // Body
+      h("div", { style: { padding: 14, overflowY: "auto", flex: 1, minHeight: 0 } },
+        phase === "camera" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 10 } },
+          h("div", { style: { position: "relative", borderRadius: 12, overflow: "hidden", background: "#111827", aspectRatio: "4 / 3", display: "flex", alignItems: "center", justifyContent: "center" } },
+            h("video", { ref: videoRef, playsInline: true, muted: true, style: { width: "100%", height: "100%", objectFit: "cover", display: camError ? "none" : "block" } }),
+            !camError ? h("div", { style: { position: "absolute", inset: 12, border: "2px dashed rgba(255,255,255,0.55)", borderRadius: 10, pointerEvents: "none" } }) : null,
+            camError ? h("div", { style: { padding: 18, color: "#E5E7EB", textAlign: "center", fontSize: 13, lineHeight: 1.5 } }, camError)
+              : !camReady ? h("div", { style: { position: "absolute", color: "#fff", fontSize: 13, background: "rgba(0,0,0,0.45)", padding: "6px 12px", borderRadius: 8 } }, "Membuka kamera...") : null,
+          ),
+          h("div", { style: { fontSize: 12, color: COLORS.sub, textAlign: "center", lineHeight: 1.4 } },
+            "Susun barang berdampingan agar kemasan terlihat jelas & tidak saling menumpuk."),
+          camError ? h("button", {
+            type: "button",
+            "data-testid": "foto-ai-file-btn",
+            onClick: () => fileInputRef.current && fileInputRef.current.click(),
+            style: { width: "100%", padding: "13px 16px", borderRadius: 10, border: "none", background: "#4F46E5", color: "#fff", fontSize: 15, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 },
+          }, h(Icon, { name: "camera", size: 18, color: "#fff" }), "Ambil dari Kamera HP / Galeri")
+          : h(React.Fragment, null,
+              h("button", {
+                type: "button",
+                "data-testid": "foto-ai-capture-btn",
+                disabled: !camReady,
+                onClick: handleCaptureVideo,
+                style: { width: "100%", padding: "13px 16px", borderRadius: 10, border: "none", background: "#4F46E5", color: "#fff", fontSize: 15, fontWeight: 800, cursor: camReady ? "pointer" : "default", opacity: camReady ? 1 : 0.5, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 },
+              }, h(Icon, { name: "camera", size: 18, color: "#fff" }), "Jepret & Scan AI"),
+              h("button", {
+                type: "button",
+                "data-testid": "foto-ai-file-btn",
+                onClick: () => fileInputRef.current && fileInputRef.current.click(),
+                style: { width: "100%", padding: "10px 14px", borderRadius: 10, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontSize: 13, fontWeight: 700, cursor: "pointer" },
+              }, "Ambil dari Kamera HP / Galeri"),
+            ),
+        ) : null,
+
+        phase === "analyzing" ? h("div", { style: { display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: "8px 0" } },
+          snapshotUrl ? h("img", { src: snapshotUrl, alt: "Foto barang", style: { width: "100%", maxHeight: 230, objectFit: "cover", borderRadius: 10, border: `1px solid ${COLORS.border}` } }) : null,
+          h("div", { style: { display: "flex", alignItems: "center", gap: 8, color: "#4338CA", fontWeight: 800, fontSize: 14, padding: "8px 0" } },
+            h(Icon, { name: "refreshcw", size: 17, color: "#4338CA" }),
+            "AI sedang mengenali & menghitung barang..."),
+          h("div", { style: { fontSize: 12, color: COLORS.sub, textAlign: "center" } }, "Mohon tunggu beberapa detik."),
+        ) : null,
+
+        phase === "error" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 12 } },
+          snapshotUrl ? h("img", { src: snapshotUrl, alt: "Foto barang", style: { width: "100%", maxHeight: 190, objectFit: "cover", borderRadius: 10, border: `1px solid ${COLORS.border}` } }) : null,
+          h("div", {
+            "data-testid": "foto-ai-error",
+            style: { background: "#FEF2F2", border: "1px solid #FECACA", color: "#991B1B", borderRadius: 10, padding: 12, fontSize: 13, lineHeight: 1.5, fontWeight: 600 },
+          }, errorMsg),
+          h("div", { style: { display: "flex", gap: 8 } },
+            h("button", { type: "button", onClick: () => setPhase("camera"), style: { flex: 1, padding: "11px 0", borderRadius: 9, border: "none", background: "#4F46E5", color: "#fff", fontWeight: 700, fontSize: 13.5, cursor: "pointer" } }, "Foto Ulang"),
+            h("button", { type: "button", onClick: () => { stopCamera(); onClose(); }, style: { flex: 1, padding: "11px 0", borderRadius: 9, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontWeight: 700, fontSize: 13.5, cursor: "pointer" } }, "Tutup"),
+          ),
+        ) : null,
+
+        phase === "review" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 10 } },
+          // Mini snapshot header
+          h("div", { style: { display: "flex", alignItems: "center", gap: 10, background: COLORS.bg, borderRadius: 10, padding: 8 } },
+            snapshotUrl ? h("img", { src: snapshotUrl, alt: "Hasil jepret", onClick: () => setShowZoom((z) => !z), style: { width: 58, height: 48, objectFit: "cover", borderRadius: 7, cursor: "pointer", flexShrink: 0, border: `1px solid ${COLORS.border}` } }) : null,
+            h("div", { style: { flex: 1, minWidth: 0 } },
+              h("div", { style: { fontSize: 13, fontWeight: 800, color: COLORS.ink } }, `Terdeteksi ${detections.length} jenis produk`),
+              h("div", { style: { fontSize: 11.5, color: COLORS.sub } }, "Cek centang & jumlah sebelum masuk keranjang."),
+            ),
+            h("button", { type: "button", onClick: () => setPhase("camera"), style: { padding: "6px 10px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: "#fff", fontSize: 11.5, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" } }, "Foto Ulang"),
+          ),
+          showZoom && snapshotUrl ? h("img", { src: snapshotUrl, alt: "Zoom foto", onClick: () => setShowZoom(false), style: { width: "100%", borderRadius: 10, border: `1px solid ${COLORS.border}`, cursor: "pointer" } }) : null,
+
+          detections.length === 0
+            ? h("div", { style: { padding: "18px 12px", textAlign: "center", background: "#FEF3C7", border: "1px solid #FDE68A", borderRadius: 10, color: "#92400E", fontSize: 13, fontWeight: 600 } },
+                "Belum ada produk katalog yang cocok di foto ini. Coba foto lebih dekat & terang, atau cari manual di bawah.")
+            : h("div", { style: { display: "flex", flexDirection: "column", gap: 7 } },
+                detections.map((it) => {
+                  const cm = confMeta(it.confidence);
+                  const photo = photos && photos[it.productId];
+                  return h("div", {
+                    key: it.productId,
+                    "data-testid": `foto-ai-item-${it.productId}`,
+                    style: { display: "flex", alignItems: "center", gap: 9, padding: "9px 10px", borderRadius: 10, background: it.checked ? "#fff" : "#FFFBEB", border: `1.5px solid ${it.checked ? cm.border : "#F59E0B"}` },
+                  },
+                    h("input", {
+                      type: "checkbox",
+                      checked: !!it.checked,
+                      onChange: () => toggleItem(it.productId),
+                      style: { width: 18, height: 18, accentColor: COLORS.teal, flexShrink: 0, cursor: "pointer" },
+                    }),
+                    photo
+                      ? h("img", { src: thumbUrl(photo, 96), onError: fotoFallback(photo), alt: "", style: { width: 34, height: 34, borderRadius: 6, objectFit: "cover", flexShrink: 0 } })
+                      : h("div", { style: { width: 34, height: 34, borderRadius: 6, background: COLORS.bg, color: COLORS.sub, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 800, flexShrink: 0 } }, (it.name || "?").slice(0, 2).toUpperCase()),
+                    h("div", { style: { flex: 1, minWidth: 0 } },
+                      h("div", { style: { fontSize: 13, fontWeight: 700, color: COLORS.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, it.name),
+                      h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 2 } },
+                        h("span", { style: { fontSize: 11.5, color: COLORS.teal, fontWeight: 700 } }, rupiah(it.price)),
+                        h("span", { style: { fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 4, background: cm.bg, color: cm.fg } }, cm.label),
+                      ),
+                      it.note ? h("div", { style: { fontSize: 10.5, color: "#92400E", marginTop: 2 } }, it.note) : null,
+                    ),
+                    h("div", { style: { display: "flex", alignItems: "center", gap: 4, flexShrink: 0 } },
+                      h("button", { type: "button", onClick: () => stepQty(it.productId, -1), style: { width: 26, height: 26, borderRadius: 6, border: `1px solid ${COLORS.border}`, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" } }, h(Icon, { name: "minus", size: 12 })),
+                      h("span", { style: { minWidth: 20, textAlign: "center", fontSize: 13, fontWeight: 800 } }, it.qty),
+                      h("button", { type: "button", onClick: () => stepQty(it.productId, 1), style: { width: 26, height: 26, borderRadius: 6, border: `1px solid ${COLORS.border}`, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" } }, h(Icon, { name: "plus", size: 12 })),
+                    ),
+                  );
+                }),
+              ),
+
+          unmatched.length > 0 ? h("div", { style: { background: "#F8FAFC", border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "8px 10px", fontSize: 11.5, color: COLORS.sub, lineHeight: 1.45 } },
+            h("strong", { style: { color: COLORS.ink } }, "Belum cocok di katalog: "),
+            unmatched.map((u) => `${u.label}${u.qty > 1 ? ` (×${u.qty})` : ""}`).join(", ")) : null,
+
+          // Quick inline search to add missed item
+          h("div", { style: { borderTop: `1px solid ${COLORS.border}`, paddingTop: 9 } },
+            h("div", { style: { position: "relative" } },
+              h(Icon, { name: "search", size: 14, style: { position: "absolute", left: 10, top: 10 }, color: COLORS.sub }),
+              h("input", {
+                type: "text",
+                value: addSearch,
+                onChange: (e) => setAddSearch(e.target.value),
+                placeholder: "+ Ada barang terlewat? Cari nama produk...",
+                style: { width: "100%", padding: "7px 10px 7px 30px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 12.5, boxSizing: "border-box" },
+              }),
+            ),
+            manualCandidates.length > 0 ? h("div", { style: { display: "flex", flexDirection: "column", gap: 4, marginTop: 6 } },
+              manualCandidates.map((p) => h("button", {
+                key: p.id, type: "button", onClick: () => addManualFromSearch(p),
+                style: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 9px", borderRadius: 7, border: `1px solid ${COLORS.border}`, background: "#fff", cursor: "pointer", fontSize: 12.5, textAlign: "left" },
+              },
+                h("span", { style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, `+ ${p.name}`),
+                h("span", { style: { color: COLORS.teal, fontWeight: 700, flexShrink: 0, marginLeft: 8 } }, rupiah(p.price)),
+              )),
+            ) : null,
+          ),
+        ) : null,
+      ),
+
+      // Footer for review phase
+      phase === "review" ? h("div", { style: { padding: "10px 14px", borderTop: `1px solid ${COLORS.border}`, background: "#fff", flexShrink: 0 } },
+        h("button", {
+          type: "button",
+          "data-testid": "foto-ai-add-cart-btn",
+          disabled: checkedItems.length === 0,
+          onClick: handleConfirmAdd,
+          style: { width: "100%", padding: "12px 14px", borderRadius: 10, border: "none", background: COLORS.teal, color: "#fff", fontSize: 14, fontWeight: 800, cursor: checkedItems.length > 0 ? "pointer" : "default", opacity: checkedItems.length > 0 ? 1 : 0.45 },
+        }, checkedItems.length > 0 ? `Masukkan ${totalCheckedQty} Barang (${rupiah(totalCheckedRp)})` : "Centang minimal 1 barang"),
+      ) : null,
+    ),
+  );
+}
+
 // Kategori pengeluaran dipisah biar rekapnya jelas dipakai untuk apa: Belanja Produk (Stok) —
 // untuk restock barang dagangan, dilengkapi nama Supplier/tempat beli; Operasional — biaya jalan
 // usaha sehari-hari (listrik, dll); Pengambilan Pribadi — uang yang diambil pemilik toko untuk
@@ -12129,6 +12583,7 @@ function KasirAWStore() {
   // Step 1c — form "Catat Utang" mandiri (toggle Berikan/Terima), lihat CatatUtangModal & submitCatatUtang.
   const [showCatatUtang, setShowCatatUtang] = useState(false);
   const [showQuickPiutang, setShowQuickPiutang] = useState(false);
+  const [showFotoAiScan, setShowFotoAiScan] = useState(false);
 
   // --- FITUR: Utang Usaha (Kewajiban bisnis — pinjaman, cicilan, utang lainnya) ---
   const [utangUsahaList, setUtangUsahaList] = useState([]);
@@ -12274,7 +12729,7 @@ function KasirAWStore() {
   );
 
   const editingRef = useRef(false);
-  editingRef.current = !!editingProduct || showCheckout || !!confirmState || !!sumberState || showTodayHistory || showBulk || showOpname || showServisForm || !!servisPaymentTarget || !!servisCancelTarget || showBelanjaStokFull || !!servisNotaTarget || showCatatUtang || showQuickPiutang || kasHantuScan.open || showUtangUsahaForm || !!bayarCicilanTarget;
+  editingRef.current = !!editingProduct || showCheckout || !!confirmState || !!sumberState || showTodayHistory || showBulk || showOpname || showServisForm || !!servisPaymentTarget || !!servisCancelTarget || showBelanjaStokFull || !!servisNotaTarget || showCatatUtang || showQuickPiutang || showFotoAiScan || kasHantuScan.open || showUtangUsahaForm || !!bayarCicilanTarget;
   const queryRef = useRef(null);
   const productGridRef = useRef(null);
   const scannerTargetRef = useRef(null);
@@ -13851,15 +14306,15 @@ function KasirAWStore() {
     setTimeout(() => setBackupMsg(""), 9000);
   };
 
-  useEffect(() => { if (tab === "kasir" && queryRef.current && !showCheckout && !showScanner && !showManualItem && !showBelanjaStokFull && !showQuickPiutang) queryRef.current.focus(); }, [tab, showCheckout, showScanner, showManualItem, showBelanjaStokFull, showQuickPiutang]);
+  useEffect(() => { if (tab === "kasir" && queryRef.current && !showCheckout && !showScanner && !showManualItem && !showBelanjaStokFull && !showQuickPiutang && !showFotoAiScan) queryRef.current.focus(); }, [tab, showCheckout, showScanner, showManualItem, showBelanjaStokFull, showQuickPiutang, showFotoAiScan]);
 
   useEffect(() => {
     const handler = (e) => {
       if (e.key === "F10") { e.preventDefault(); setShowQuickCatatan((v) => !v); return; }
       if (e.altKey && (e.key === "c" || e.key === "C")) { e.preventDefault(); setShowQuickCatatan((v) => !v); return; }
-      if (e.key === "F3" && !showCheckout && !showQuickPiutang) { e.preventDefault(); setShowManualItem((v) => !v); return; }
-      if (e.key === "F4" && !showCheckout && !showQuickPiutang) { e.preventDefault(); setShowQuickDompetTx((v) => !v); return; }
-      if (e.key === "F7" && !showCheckout && !showBelanjaStokFull && !showQuickPiutang) { e.preventDefault(); setShowBelanjaStokFull(true); return; }
+      if (e.key === "F3" && !showCheckout && !showQuickPiutang && !showFotoAiScan) { e.preventDefault(); setShowManualItem((v) => !v); return; }
+      if (e.key === "F4" && !showCheckout && !showQuickPiutang && !showFotoAiScan) { e.preventDefault(); setShowQuickDompetTx((v) => !v); return; }
+      if (e.key === "F7" && !showCheckout && !showBelanjaStokFull && !showQuickPiutang && !showFotoAiScan) { e.preventDefault(); setShowBelanjaStokFull(true); return; }
       if (e.key === "F8") { e.preventDefault(); if (cart.length > 0 && !showCheckout) setShowCheckout(true); }
       else if (e.key === "F9" && kasirTampilan === "sid" && tab === "kasir" && kasirView === "jual") { e.preventDefault(); if (cart.length > 0 && !showCheckout) setShowParkName(true); }
       else if (e.key === "F6" && kasirTampilan === "sid" && tab === "kasir" && kasirView === "jual") { e.preventDefault(); if (parkedList.length > 0 && !showCheckout) setShowParked(true); }
@@ -14194,6 +14649,47 @@ function KasirAWStore() {
       return [...prev, buildCartLineFromProduct(product, isSaldo ? null : satuan)];
     });
   };
+  const addBulkAiDetectionsToCart = (items) => {
+    const list = Array.isArray(items) ? items : [];
+    if (list.length === 0) return;
+    const byId = new Map((products || []).map((p) => [p.id, p]));
+    let addedCount = 0;
+    let skippedVar = 0;
+    setCart((prev) => {
+      const next = prev.map((l) => ({ ...l }));
+      for (const det of list) {
+        const product = byId.get(det.productId);
+        if (!product) continue;
+        if (product.variablePrice) { skippedVar += 1; continue; }
+        const qtyToAdd = Math.min(99, Math.max(1, Math.round(Number(det.qty) || 1)));
+        const isSaldo = product.jenisSaldo === "topup" || product.jenisSaldo === "tariktunai";
+        const maxAvail = effectiveStock(product);
+        const idx = next.findIndex((l) => l.id === product.id && l.satuanId === null && !l.variable);
+        if (idx >= 0) {
+          const curQty = next[idx].qty;
+          const cap = (!isSaldo && product.trackStock && !canOversell(product)) ? Math.max(curQty, maxAvail) : curQty + qtyToAdd;
+          const newQty = Math.min(cap, curQty + qtyToAdd);
+          if (newQty > curQty) {
+            addedCount += (newQty - curQty);
+            next[idx] = { ...next[idx], qty: newQty, price: (isSaldo || next[idx].priceEdited) ? next[idx].price : effectiveUnitPrice(product, newQty) };
+          }
+        } else {
+          const cap = (!isSaldo && product.trackStock && !canOversell(product)) ? Math.max(0, maxAvail) : qtyToAdd;
+          const finalQty = Math.min(cap, qtyToAdd);
+          if (finalQty <= 0) continue;
+          const line = buildCartLineFromProduct(product, null);
+          next.push({ ...line, qty: finalQty, price: isSaldo ? line.price : effectiveUnitPrice(product, finalQty) });
+          addedCount += finalQty;
+        }
+      }
+      return next;
+    });
+    if (addedCount > 0) {
+      notifyCatatan(`${addedCount} barang dari Foto AI masuk ke keranjang${skippedVar > 0 ? ` (${skippedVar} harga bebas dilewati)` : ""}!`);
+    } else if (skippedVar > 0) {
+      notifyCatatan("Barang harga bebas perlu dimasukkan manual lewat tap produk.");
+    }
+  };
   // Guard anti-dobel scan: kalau kode yang sama kebaca lewat 2 jalur (auto-detect saat mengetik
   // & tombol Enter dari scanner) dalam waktu berdekatan, cuma diproses sekali. Ini yang bikin
   // 1x scan kadang malah nambah 2x (atau kelipatannya) di laptop yang render-nya agak lambat.
@@ -14367,7 +14863,7 @@ function KasirAWStore() {
 
   const kbdCtxRef = useRef({});
   kbdCtxRef.current = {
-    tab, modalOpen: showCheckout || showScanner || !!editingProduct || showParked || showParkName || !!varPricePrompt || !!confirmState || !!sumberState || showTodayHistory,
+    tab, modalOpen: showCheckout || showScanner || showFotoAiScan || !!editingProduct || showParked || showParkName || !!varPricePrompt || !!confirmState || !!sumberState || showTodayHistory,
     moveGridSelection, handleQuerySubmit,
   };
   useEffect(() => {
@@ -15857,8 +16353,8 @@ function KasirAWStore() {
               style: { flexShrink: 0, padding: "5px 12px", borderRadius: 8, background: "#fff", border: "1px solid #B58316", color: "#573900", fontWeight: 700, fontSize: 12 },
             }, "Batal Edit"),
           ) : null,
-          h("div", { style: { position: "sticky", top: headerCollapsed ? 40 : 80, zIndex: 20, background: COLORS.bg, paddingTop: 2, paddingBottom: 6, display: "flex", gap: 8, marginBottom: 2 } },
-            h("div", { style: { position: "relative", flex: 1 } },
+          h("div", { style: { position: "sticky", top: headerCollapsed ? 40 : 80, zIndex: 20, background: COLORS.bg, paddingTop: 2, paddingBottom: 6, display: "flex", gap: 8, marginBottom: 2, flexWrap: "wrap" } },
+            h("div", { style: { position: "relative", flex: "1 1 200px", minWidth: 0 } },
               h(Icon, { name: "search", size: 16, style: { position: "absolute", left: 10, top: 15 }, color: COLORS.sub }),
               h("input", { ref: queryRef, value: query, onChange: (e) => handleQueryChange(e.target.value), onKeyDown: handleSearchKeyDown, placeholder: "Ketik nama, atau scan barcode di sini... (pakai panah ↑↓ lalu Enter)", style: { width: "100%", padding: `13px ${query ? 36 : 10}px 13px 36px`, borderRadius: 10, border: `1px solid ${COLORS.border}`, fontSize: 16, boxSizing: "border-box" } }),
               query ? h("button", {
@@ -15867,9 +16363,16 @@ function KasirAWStore() {
                 style: { position: "absolute", right: 6, top: 6, width: 22, height: 22, borderRadius: 999, border: "none", background: COLORS.border, color: COLORS.ink, display: "flex", alignItems: "center", justifyContent: "center" },
               }, h(Icon, { name: "x", size: 13 })) : null,
             ),
-            h("button", { onClick: () => { setScanError(null); setShowScanner(true); }, style: { padding: "0 18px", minHeight: 48, borderRadius: 10, border: "none", background: COLORS.teal, color: "#fff", display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700 } }, h(Icon, { name: "scanline", size: 18 }), " Kamera"),
-            h("button", { onClick: openNewProduct, title: "Tambah barang baru tanpa pindah tab", style: { padding: "0 18px", minHeight: 48, borderRadius: 10, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700 } }, h(Icon, { name: "plus", size: 18 }), " Barang"),
-            !isStandalone ? h("button", { onClick: toggleFullscreen, title: isFs ? "Keluar dari layar penuh" : "Layar penuh: lebih lebar, bar browser disembunyikan", style: { padding: "0 18px", minHeight: 48, borderRadius: 10, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontSize: 14, fontWeight: 700, whiteSpace: "nowrap" } }, isFs ? "Keluar Layar Penuh" : "Layar Penuh") : null,
+            h("button", { onClick: () => { setScanError(null); setShowScanner(true); }, style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: "none", background: COLORS.teal, color: "#fff", display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" } }, h(Icon, { name: "scanline", size: 18 }), " Kamera"),
+            h("button", {
+              type: "button",
+              "data-testid": "kasir-btn-foto-ai",
+              onClick: () => setShowFotoAiScan(true),
+              title: "Foto banyak barang sekaligus (tanpa barcode) — dikenali otomatis oleh AI",
+              style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: "none", background: "#4F46E5", color: "#fff", display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" },
+            }, h(Icon, { name: "camera", size: 18, color: "#fff" }), " Foto AI"),
+            h("button", { onClick: openNewProduct, title: "Tambah barang baru tanpa pindah tab", style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" } }, h(Icon, { name: "plus", size: 18 }), " Barang"),
+            !isStandalone ? h("button", { onClick: toggleFullscreen, title: isFs ? "Keluar dari layar penuh" : "Layar penuh: lebih lebar, bar browser disembunyikan", style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontSize: 14, fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer" } }, isFs ? "Keluar Layar Penuh" : "Layar Penuh") : null,
           ),
           notFoundMsg ? h("div", { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", background: "#FBEAE8", color: COLORS.danger, borderRadius: 8, padding: "6px 10px", fontSize: 12.5, marginBottom: 8 } },
             h("span", null, `Barang/barcode "${notFoundMsg}" tidak ditemukan.`),
@@ -16105,6 +16608,13 @@ function KasirAWStore() {
             h("div", { style: { color: "#fff", fontSize: 13, marginTop: 12, textAlign: "center" } }, "Arahkan kamera ke barcode barang"),
           ),
     ) : null,
+
+    showFotoAiScan ? h(FotoAiScanModal, {
+      products,
+      photos,
+      onAddBulk: addBulkAiDetectionsToCart,
+      onClose: () => setShowFotoAiScan(false),
+    }) : null,
   );
 }
 
