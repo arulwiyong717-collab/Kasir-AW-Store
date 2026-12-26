@@ -6527,117 +6527,263 @@ function QuickPiutangModal({ list, customers, loading, onPayGrouped, onOpenCatat
 }
 
 // =============================================================================
-// Foto AI (Single-Shot Multi-Item Product Scanner) — kirim 1 foto meja kasir ke
-// endpoint server aman `/api/scan-products` (Gemini Vision) lalu tampilkan daftar
-// konfirmasi jumlah & centang sebelum dimasukkan ke keranjang Kasir.
+// Scan Foto Produk (100% Lokal di HP/Browser — Tanpa Server AI, Tanpa Kuota)
+// Mencocokkan langsung sorotan kamera dengan foto produk yang sudah tersimpan
+// di menu Produk/Stok. Sidik jari visual disimpan di localStorage supaya scan
+// langsung sat-set (< 1 detik) bahkan di sinyal lemah maupun di GitHub Pages.
 // =============================================================================
-function compactCatalogForAi(products) {
-  const out = [];
-  for (const p of Array.isArray(products) ? products : []) {
-    if (!p || !p.id || !p.name) continue;
-    if (p.jenisSaldo === "topup" || p.jenisSaldo === "tariktunai" || p.isTarikTunai) continue;
-    const item = { id: String(p.id).trim(), name: String(p.name).trim().slice(0, 80) };
-    if (p.category) item.category = String(p.category).trim().slice(0, 40);
-    if (Number.isFinite(Number(p.price)) && Number(p.price) > 0) item.price = Math.round(Number(p.price));
-    out.push(item);
-    if (out.length >= 1000) break;
+const VISUAL_FP_CACHE_KEY = "awstore:visual-fp-v1";
+const VISUAL_FP_SIZE = 48;
+
+function vmClamp01(v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
+function vmL2Norm(arr) {
+  let sumSq = 0;
+  for (let i = 0; i < arr.length; i++) sumSq += arr[i] * arr[i];
+  const norm = Math.sqrt(sumSq);
+  if (norm < 1e-8) return arr.map(() => 0);
+  return arr.map((v) => Math.round((v / norm) * 10000) / 10000);
+}
+function vmCosine(a, b) {
+  const n = Math.min(a.length, b.length);
+  let dot = 0, sa = 0, sb = 0;
+  for (let i = 0; i < n; i++) {
+    dot += a[i] * b[i];
+    sa += a[i] * a[i];
+    sb += b[i] * b[i];
   }
-  return out;
+  const denom = Math.sqrt(sa) * Math.sqrt(sb);
+  return denom < 1e-8 ? 0 : vmClamp01(dot / denom);
 }
-
-function aiScanNormConf(val) {
-  const c = String(val || "").toLowerCase().trim();
-  if (c === "tinggi" || c === "high") return "tinggi";
-  if (c === "rendah" || c === "low") return "rendah";
-  return "sedang";
-}
-
-function aiScanConfRank(c) {
-  return c === "rendah" ? 0 : c === "sedang" ? 1 : 2;
-}
-
-function normalizeAiScanDetections(rawItems, products) {
-  const byId = new Map();
-  const byName = new Map();
-  for (const p of Array.isArray(products) ? products : []) {
-    if (!p || !p.id || !p.name) continue;
-    byId.set(String(p.id), p);
-    const key = String(p.name).trim().toLowerCase();
-    if (key && !byName.has(key)) byName.set(key, p);
+function vmRgbToHsv(r, g, b) {
+  const rf = r / 255, gf = g / 255, bf = b / 255;
+  const max = Math.max(rf, gf, bf), min = Math.min(rf, gf, bf), d = max - min;
+  let hDeg = 0;
+  if (d > 1e-6) {
+    if (max === rf) hDeg = ((gf - bf) / d) % 6;
+    else if (max === gf) hDeg = (bf - rf) / d + 2;
+    else hDeg = (rf - gf) / d + 4;
+    hDeg *= 60;
+    if (hDeg < 0) hDeg += 360;
   }
-  const merged = new Map();
-  for (const raw of Array.isArray(rawItems) ? rawItems : []) {
-    if (!raw || typeof raw !== "object") continue;
-    const prod = (raw.productId && byId.get(String(raw.productId))) || (raw.name && byName.get(String(raw.name).trim().toLowerCase())) || null;
-    if (!prod) continue;
-    const qty = Math.min(99, Math.max(1, Math.round(Number(raw.qty) || 1)));
-    const conf = aiScanNormConf(raw.confidence);
-    const note = String(raw.note || "").trim().slice(0, 100);
-    const existing = merged.get(prod.id);
-    if (existing) {
-      existing.qty = Math.min(99, existing.qty + qty);
-      if (aiScanConfRank(conf) < aiScanConfRank(existing.confidence)) {
-        existing.confidence = conf;
-        existing.checked = conf !== "rendah";
-      }
-      if (note && !existing.note) existing.note = note;
-    } else {
-      merged.set(prod.id, {
-        productId: prod.id,
-        name: prod.name,
-        price: Math.max(0, Math.round(Number(prod.price) || 0)),
-        category: String(prod.category || ""),
-        qty,
-        confidence: conf,
-        note,
-        checked: conf !== "rendah",
-      });
+  return [hDeg, max < 1e-6 ? 0 : d / max, max];
+}
+function extractVisualFingerprint(rgba, width, height) {
+  const w = Math.max(1, Math.floor(width));
+  const hPx = Math.max(1, Math.floor(height));
+  const hist = new Array(16).fill(0);
+  const G = 4;
+  const gridR = new Array(G * G).fill(0);
+  const gridG = new Array(G * G).fill(0);
+  const gridB = new Array(G * G).fill(0);
+  const gridCnt = new Array(G * G).fill(0);
+  const E = 8;
+  const lumGrid = new Array(E * E).fill(0);
+  const lumCnt = new Array(E * E).fill(0);
+  let meanLum = 0, totalW = 0;
+
+  for (let y = 0; y < hPx; y++) {
+    const gy = Math.min(G - 1, Math.floor((y * G) / hPx));
+    const ey = Math.min(E - 1, Math.floor((y * E) / hPx));
+    const ny = (y / hPx) - 0.5;
+    for (let x = 0; x < w; x++) {
+      const idx = (y * w + x) * 4;
+      const a = rgba[idx + 3] !== undefined ? rgba[idx + 3] : 255;
+      if (a < 32) continue;
+      const r = rgba[idx], g = rgba[idx + 1], b = rgba[idx + 2];
+      const nx = (x / w) - 0.5;
+      const weight = 1 - 0.45 * Math.min(1, (nx * nx + ny * ny) * 2.4);
+      const [hue, sat, val] = vmRgbToHsv(r, g, b);
+      const chromaW = Math.min(1, sat * 1.6) * weight;
+      const neutralW = Math.max(0, 1 - sat * 1.6) * weight;
+      if (chromaW > 0) hist[Math.min(11, Math.floor(hue / 30))] += chromaW;
+      if (neutralW > 0) hist[12 + Math.min(3, Math.floor(val * 4))] += neutralW;
+      const gx = Math.min(G - 1, Math.floor((x * G) / w));
+      const gIdx = gy * G + gx;
+      gridR[gIdx] += r / 255; gridG[gIdx] += g / 255; gridB[gIdx] += b / 255; gridCnt[gIdx] += 1;
+      const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+      const ex = Math.min(E - 1, Math.floor((x * E) / w));
+      const eIdx = ey * E + ex;
+      lumGrid[eIdx] += lum; lumCnt[eIdx] += 1;
+      meanLum += lum; totalW += 1;
     }
   }
-  return Array.from(merged.values());
+  const avgL = totalW > 0 ? meanLum / totalW : 0.5;
+  const grid = [];
+  for (let i = 0; i < G * G; i++) {
+    const cnt = gridCnt[i] || 1;
+    const mr = gridR[i] / cnt, mg = gridG[i] / cnt, mb = gridB[i] / cnt;
+    const cellL = 0.299 * mr + 0.587 * mg + 0.114 * mb;
+    grid.push(
+      Math.round((mr - cellL) * 1000) / 1000,
+      Math.round((mb - cellL) * 1000) / 1000,
+      Math.round((cellL - avgL) * 1000) / 1000
+    );
+  }
+  const lums = lumGrid.map((v, i) => (lumCnt[i] > 0 ? v / lumCnt[i] : avgL));
+  const rawEdges = [];
+  for (let y = 0; y < E; y++) {
+    for (let x = 0; x < E; x++) {
+      const l = x > 0 ? lums[y * E + (x - 1)] : lums[y * E + x];
+      const r = x + 1 < E ? lums[y * E + (x + 1)] : lums[y * E + x];
+      const u = y > 0 ? lums[(y - 1) * E + x] : lums[y * E + x];
+      const d = y + 1 < E ? lums[(y + 1) * E + x] : lums[y * E + x];
+      rawEdges.push(Math.hypot(r - l, d - u));
+    }
+  }
+  return { hist: vmL2Norm(hist), grid: vmL2Norm(grid), edges: vmL2Norm(rawEdges) };
 }
-
-function normalizeAiUnmatched(rawUnmatched) {
-  const out = [];
-  for (const item of Array.isArray(rawUnmatched) ? rawUnmatched : []) {
-    if (!item || typeof item !== "object") continue;
-    const label = String(item.label || "").trim().slice(0, 80);
-    if (!label) continue;
-    out.push({ label, qty: Math.min(99, Math.max(1, Math.round(Number(item.qty) || 1))) });
-    if (out.length >= 20) break;
+function vmRotateGrid4(grid, turns) {
+  const t = ((turns % 4) + 4) % 4;
+  if (t === 0) return grid;
+  const G = 4, out = new Array(grid.length).fill(0);
+  for (let y = 0; y < G; y++) {
+    for (let x = 0; x < G; x++) {
+      let nx = x, ny = y;
+      if (t === 1) { nx = G - 1 - y; ny = x; }
+      else if (t === 2) { nx = G - 1 - x; ny = G - 1 - y; }
+      else if (t === 3) { nx = y; ny = G - 1 - x; }
+      const s = (y * G + x) * 3, d = (ny * G + nx) * 3;
+      out[d] = grid[s]; out[d + 1] = grid[s + 1]; out[d + 2] = grid[s + 2];
+    }
   }
   return out;
 }
-
-function aiCompressSourceToJpeg(source, srcW, srcH, maxWidth = 1280, quality = 0.82) {
-  const scale = srcW > maxWidth ? maxWidth / srcW : 1;
-  const w = Math.max(1, Math.round(srcW * scale));
-  const hPx = Math.max(1, Math.round(srcH * scale));
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = hPx;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#FFFFFF";
-  ctx.fillRect(0, 0, w, hPx);
-  ctx.drawImage(source, 0, 0, w, hPx);
-  const dataUrl = canvas.toDataURL("image/jpeg", quality);
-  const base64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : dataUrl;
-  return { dataUrl, base64, mimeType: "image/jpeg" };
+function vmRotateEdges8(edges, turns) {
+  const t = ((turns % 4) + 4) % 4;
+  if (t === 0) return edges;
+  const E = 8, out = new Array(edges.length).fill(0);
+  for (let y = 0; y < E; y++) {
+    for (let x = 0; x < E; x++) {
+      let nx = x, ny = y;
+      if (t === 1) { nx = E - 1 - y; ny = x; }
+      else if (t === 2) { nx = E - 1 - x; ny = E - 1 - y; }
+      else if (t === 3) { nx = y; ny = E - 1 - x; }
+      out[ny * E + nx] = edges[y * E + x];
+    }
+  }
+  return out;
+}
+function compareVisualFingerprints(q, ref) {
+  const histScore = vmCosine(q.hist, ref.hist);
+  let bestSpatial = 0;
+  for (let rot = 0; rot < 4; rot++) {
+    const gSim = vmCosine(q.grid, vmRotateGrid4(ref.grid, rot));
+    const eSim = vmCosine(q.edges, vmRotateEdges8(ref.edges, rot));
+    const c = 0.62 * gSim + 0.38 * eSim;
+    if (c > bestSpatial) bestSpatial = c;
+  }
+  return Math.round(vmClamp01(0.52 * histScore + 0.48 * bestSpatial) * 100);
+}
+function rankVisualMatches(query, catalog, limit = 3) {
+  if (!query || !Array.isArray(catalog) || catalog.length === 0) return [];
+  const scored = catalog.map((entry) => {
+    const fullScore = compareVisualFingerprints(query, entry.fp);
+    const centerScore = entry.centerFp ? compareVisualFingerprints(query, entry.centerFp) : 0;
+    return { productId: entry.productId, score: Math.max(fullScore, centerScore) };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  const top = scored.slice(0, Math.max(1, limit));
+  const best = top[0];
+  const secondScore = top.length > 1 ? top[1].score : 0;
+  return top.map((it, idx) => ({
+    productId: it.productId,
+    score: it.score,
+    confident: idx === 0 && best.score >= 62 && (best.score - secondScore >= 6 || best.score >= 78),
+  }));
 }
 
-function FotoAiScanModal({ products, photos, onAddBulk, onClose }) {
+function vmLoadCache() {
+  try {
+    const raw = localStorage.getItem(VISUAL_FP_CACHE_KEY);
+    return raw ? JSON.parse(raw) : {};
+  } catch (e) { return {}; }
+}
+function vmSaveCache(cache) {
+  try { localStorage.setItem(VISUAL_FP_CACHE_KEY, JSON.stringify(cache)); } catch (e) {}
+}
+function vmExtractFromSource(source, srcW, srcH, cropRatio = 1) {
+  const w = Math.max(1, srcW), hPx = Math.max(1, srcH);
+  const minSide = Math.min(w, hPx);
+  const side = Math.max(1, minSide * cropRatio);
+  const sx = (w - side) / 2;
+  const sy = (hPx - side) / 2;
+  const canvas = document.createElement("canvas");
+  canvas.width = VISUAL_FP_SIZE;
+  canvas.height = VISUAL_FP_SIZE;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, VISUAL_FP_SIZE, VISUAL_FP_SIZE);
+  ctx.drawImage(source, sx, sy, side, side, 0, 0, VISUAL_FP_SIZE, VISUAL_FP_SIZE);
+  const imgData = ctx.getImageData(0, 0, VISUAL_FP_SIZE, VISUAL_FP_SIZE);
+  return extractVisualFingerprint(imgData.data, VISUAL_FP_SIZE, VISUAL_FP_SIZE);
+}
+function vmLoadUrlFingerprint(url) {
+  return new Promise((resolve) => {
+    const src = thumbUrl(url, 128);
+    const img = new Image();
+    img.crossOrigin = "anonymous";
+    const timer = setTimeout(() => resolve(null), 8000);
+    img.onload = () => {
+      clearTimeout(timer);
+      try {
+        const w = img.naturalWidth || img.width;
+        const hPx = img.naturalHeight || img.height;
+        const fp = vmExtractFromSource(img, w, hPx, 1);
+        const centerFp = vmExtractFromSource(img, w, hPx, 0.72);
+        resolve({ fp, centerFp });
+      } catch (e) {
+        resolve(null);
+      }
+    };
+    img.onerror = () => { clearTimeout(timer); resolve(null); };
+    img.src = src;
+  });
+}
+async function vmWarmupProductPhoto(productId, urlOrNull) {
+  if (!productId) return;
+  const cache = vmLoadCache();
+  if (!urlOrNull) {
+    if (cache[productId]) { delete cache[productId]; vmSaveCache(cache); }
+    return;
+  }
+  const pair = await vmLoadUrlFingerprint(urlOrNull);
+  if (pair) {
+    const latest = vmLoadCache();
+    latest[productId] = { url: urlOrNull, fp: pair.fp, centerFp: pair.centerFp };
+    vmSaveCache(latest);
+  }
+}
+
+function FotoVisualScanModal({ products, photos, onAddProduct, onClose }) {
   const videoRef = useRef(null);
   const streamRef = useRef(null);
   const fileInputRef = useRef(null);
-  const [phase, setPhase] = useState("camera"); // "camera" | "analyzing" | "review" | "error"
-  const [camError, setCamError] = useState("");
+  const catalogRef = useRef([]);
   const [camReady, setCamReady] = useState(false);
+  const [camError, setCamError] = useState("");
+  const [indexState, setIndexState] = useState({ done: 0, total: 0, ready: false, failed: 0 });
+  const [matches, setMatches] = useState([]);
   const [snapshotUrl, setSnapshotUrl] = useState("");
-  const [showZoom, setShowZoom] = useState(false);
-  const [detections, setDetections] = useState([]);
-  const [unmatched, setUnmatched] = useState([]);
-  const [errorMsg, setErrorMsg] = useState("");
-  const [addSearch, setAddSearch] = useState("");
+  const [addedCount, setAddedCount] = useState(0);
+  const [lastAddedName, setLastAddedName] = useState("");
+
+  const photoProducts = useMemo(() => {
+    const out = [];
+    for (const p of Array.isArray(products) ? products : []) {
+      if (!p || !p.id || !p.name) continue;
+      if (p.jenisSaldo === "topup" || p.jenisSaldo === "tariktunai" || p.isTarikTunai) continue;
+      const url = photos && photos[p.id];
+      if (!url) continue;
+      out.push({ product: p, url });
+    }
+    return out;
+  }, [products, photos]);
+
+  const productById = useMemo(() => {
+    const m = new Map();
+    for (const it of photoProducts) m.set(it.product.id, it.product);
+    return m;
+  }, [photoProducts]);
 
   const stopCamera = useCallback(() => {
     const s = streamRef.current;
@@ -6655,12 +6801,12 @@ function FotoAiScanModal({ products, photos, onAddBulk, onClose }) {
     stopCamera();
     setCamError("");
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      setCamError("Browser ini tidak mendukung preview kamera langsung. Gunakan tombol Ambil Foto / Galeri di bawah.");
+      setCamError("Preview kamera tidak tersedia di browser ini. Gunakan tombol Ambil Foto / Galeri di bawah.");
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 960 } },
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 640 }, height: { ideal: 480 } },
         audio: false,
       });
       streamRef.current = stream;
@@ -6675,72 +6821,79 @@ function FotoAiScanModal({ products, photos, onAddBulk, onClose }) {
   }, [stopCamera]);
 
   useEffect(() => {
-    if (phase === "camera") startCamera();
-    return () => stopCamera();
-  }, [phase, startCamera, stopCamera]);
+    let cancelled = false;
+    async function buildIndex() {
+      const total = photoProducts.length;
+      if (total === 0) {
+        catalogRef.current = [];
+        setIndexState({ done: 0, total: 0, ready: true, failed: 0 });
+        return;
+      }
+      const cache = vmLoadCache();
+      const entries = [];
+      const toFetch = [];
+      for (const it of photoProducts) {
+        const hit = cache[it.product.id];
+        if (hit && hit.url === it.url && hit.fp && Array.isArray(hit.fp.hist)) {
+          entries.push({ productId: it.product.id, fp: hit.fp, centerFp: hit.centerFp });
+        } else {
+          toFetch.push(it);
+        }
+      }
+      catalogRef.current = entries.slice();
+      let done = entries.length;
+      let failed = 0;
+      setIndexState({ done, total, ready: toFetch.length === 0, failed });
 
+      const BATCH = 6;
+      let dirty = false;
+      for (let i = 0; i < toFetch.length && !cancelled; i += BATCH) {
+        const slice = toFetch.slice(i, i + BATCH);
+        const results = await Promise.all(slice.map(async (it) => ({ it, pair: await vmLoadUrlFingerprint(it.url) })));
+        if (cancelled) return;
+        for (const r of results) {
+          done += 1;
+          if (r.pair) {
+            entries.push({ productId: r.it.product.id, fp: r.pair.fp, centerFp: r.pair.centerFp });
+            cache[r.it.product.id] = { url: r.it.url, fp: r.pair.fp, centerFp: r.pair.centerFp };
+            dirty = true;
+          } else {
+            failed += 1;
+          }
+        }
+        catalogRef.current = entries.slice();
+        setIndexState({ done, total, ready: done >= total, failed });
+      }
+      if (!cancelled && dirty) vmSaveCache(cache);
+    }
+    buildIndex();
+    return () => { cancelled = true; };
+  }, [photoProducts]);
+
+  useEffect(() => {
+    startCamera();
+    return () => stopCamera();
+  }, [startCamera, stopCamera]);
   useEffect(() => {
     const onKey = (e) => { if (e.key === "Escape") { stopCamera(); onClose(); } };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [onClose, stopCamera]);
 
-  const analyzeImage = async (imgData) => {
-    stopCamera();
-    setSnapshotUrl(imgData.dataUrl);
-    setErrorMsg("");
-    setDetections([]);
-    setUnmatched([]);
-    setPhase("analyzing");
-
-    const catalog = compactCatalogForAi(products);
-    if (catalog.length === 0) {
-      setErrorMsg("Belum ada produk fisik di katalog toko untuk dicocokkan.");
-      setPhase("error");
-      return;
-    }
-
-    const endpoint = (typeof window !== "undefined" && window.__AI_SCAN_ENDPOINT__) || "/api/scan-products";
-    try {
-      const resp = await fetch(endpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          imageBase64: imgData.base64,
-          mimeType: imgData.mimeType,
-          catalog,
-        }),
-      });
-      const contentType = String(resp.headers.get("content-type") || "");
-      if (resp.status === 404 || (!contentType.includes("application/json") && !resp.ok)) {
-        setErrorMsg("Fitur Foto AI butuh server aktif dan belum tersedia langsung di GitHub Pages statis. Anda bisa memakainya langsung lewat tautan aplikasi AI Studio yang memiliki server.");
-        setPhase("error");
-        return;
-      }
-      let json = {};
-      try { json = await resp.json(); } catch (e) { json = {}; }
-      if (!resp.ok) {
-        setErrorMsg(json.error || `Gagal memindai foto (kode ${resp.status}). Coba ulangi lagi.`);
-        setPhase("error");
-        return;
-      }
-      const normItems = normalizeAiScanDetections(json.items || [], products);
-      const normUnmatched = normalizeAiUnmatched(json.unmatched || []);
-      setDetections(normItems);
-      setUnmatched(normUnmatched);
-      setPhase("review");
-    } catch (e) {
-      setErrorMsg("Tidak dapat terhubung ke server AI. Pastikan koneksi internet stabil dan buka aplikasi lewat tautan server yang mendukung Foto AI.");
-      setPhase("error");
-    }
-  };
-
-  const handleCaptureVideo = () => {
-    const v = videoRef.current;
-    if (!v || !v.videoWidth || !v.videoHeight) return;
-    const compressed = aiCompressSourceToJpeg(v, v.videoWidth, v.videoHeight);
-    analyzeImage(compressed);
-  };
+  useEffect(() => {
+    if (!camReady || snapshotUrl) return;
+    const id = setInterval(() => {
+      const v = videoRef.current;
+      const cat = catalogRef.current;
+      if (!v || !v.videoWidth || !v.videoHeight || cat.length === 0) return;
+      try {
+        const qFp = vmExtractFromSource(v, v.videoWidth, v.videoHeight, 0.72);
+        const ranked = rankVisualMatches(qFp, cat, 3);
+        setMatches(ranked);
+      } catch (e) {}
+    }, 350);
+    return () => clearInterval(id);
+  }, [camReady, snapshotUrl]);
 
   const handlePickFile = (e) => {
     const file = e.target.files && e.target.files[0];
@@ -6748,234 +6901,177 @@ function FotoAiScanModal({ products, photos, onAddBulk, onClose }) {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
+      const dataUrl = String(reader.result || "");
       const img = new Image();
       img.onload = () => {
-        const compressed = aiCompressSourceToJpeg(img, img.naturalWidth || img.width, img.naturalHeight || img.height);
-        analyzeImage(compressed);
+        try {
+          const w = img.naturalWidth || img.width;
+          const hPx = img.naturalHeight || img.height;
+          const qFull = vmExtractFromSource(img, w, hPx, 1);
+          const qCenter = vmExtractFromSource(img, w, hPx, 0.75);
+          const cat = catalogRef.current;
+          const rankedFull = rankVisualMatches(qFull, cat, Math.min(cat.length, 6));
+          const rankedCenter = rankVisualMatches(qCenter, cat, Math.min(cat.length, 6));
+          const bestById = new Map();
+          for (const r of rankedFull.concat(rankedCenter)) {
+            const prev = bestById.get(r.productId);
+            if (!prev || r.score > prev.score) bestById.set(r.productId, r);
+          }
+          const merged = Array.from(bestById.values()).sort((a, b) => b.score - a.score).slice(0, 3);
+          const best = merged[0];
+          const second = merged.length > 1 ? merged[1].score : 0;
+          setSnapshotUrl(dataUrl);
+          setMatches(merged.map((m, idx) => ({
+            productId: m.productId,
+            score: m.score,
+            confident: idx === 0 && best.score >= 62 && (best.score - second >= 6 || best.score >= 78),
+          })));
+        } catch (err) {}
       };
-      img.onerror = () => {
-        setErrorMsg("File gambar tidak dapat dibaca. Coba ambil foto ulang.");
-        setPhase("error");
-      };
-      img.src = String(reader.result || "");
+      img.src = dataUrl;
     };
     reader.readAsDataURL(file);
   };
 
-  const toggleItem = (productId) => {
-    setDetections((prev) => prev.map((it) => it.productId === productId ? { ...it, checked: !it.checked } : it));
-  };
-  const stepQty = (productId, delta) => {
-    setDetections((prev) => prev.map((it) => {
-      if (it.productId !== productId) return it;
-      const nextQty = Math.min(99, Math.max(1, it.qty + delta));
-      return { ...it, qty: nextQty, checked: true };
-    }));
-  };
-  const addManualFromSearch = (prod) => {
-    setDetections((prev) => {
-      const idx = prev.findIndex((x) => x.productId === prod.id);
-      if (idx >= 0) {
-        const copy = [...prev];
-        copy[idx] = { ...copy[idx], qty: Math.min(99, copy[idx].qty + 1), checked: true };
-        return copy;
-      }
-      return [...prev, {
-        productId: prod.id,
-        name: prod.name,
-        price: Math.max(0, Math.round(Number(prod.price) || 0)),
-        category: String(prod.category || ""),
-        qty: 1,
-        confidence: "tinggi",
-        note: "Ditambahkan manual",
-        checked: true,
-      }];
-    });
-    setAddSearch("");
+  const handleAddMatch = (product) => {
+    if (!product) return;
+    onAddProduct(product);
+    setAddedCount((n) => n + 1);
+    setLastAddedName(product.name);
   };
 
-  const checkedItems = detections.filter((d) => d.checked && d.qty > 0);
-  const totalCheckedQty = checkedItems.reduce((s, d) => s + d.qty, 0);
-  const totalCheckedRp = checkedItems.reduce((s, d) => s + d.price * d.qty, 0);
-  const manualCandidates = addSearch.trim().length >= 2
-    ? (products || []).filter((p) => p && !p.isTarikTunai && p.jenisSaldo !== "topup" && p.jenisSaldo !== "tariktunai" && String(p.name || "").toLowerCase().includes(addSearch.trim().toLowerCase())).slice(0, 6)
-    : [];
-
-  const handleConfirmAdd = () => {
-    if (checkedItems.length === 0) return;
-    onAddBulk(checkedItems);
-    stopCamera();
-    onClose();
-  };
-
-  const confMeta = (c) => c === "tinggi"
-    ? { label: "Yakin", bg: "#E7F3E8", fg: "#166534", border: COLORS.border }
-    : c === "rendah"
-      ? { label: "Cek ulang", bg: "#FEF3C7", fg: "#92400E", border: "#F59E0B" }
-      : { label: "Cukup yakin", bg: "#E0F2FE", fg: "#075985", border: COLORS.border };
+  const validMatches = matches
+    .map((m) => ({ ...m, product: productById.get(m.productId) }))
+    .filter((m) => m.product && m.score >= 25);
 
   return h("div", {
-    "data-testid": "foto-ai-modal",
-    style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.68)", zIndex: 62, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 },
-    onClick: (e) => { if (e.target === e.currentTarget) { stopCamera(); onClose(); } },
+    "data-testid": "scan-foto-modal",
+    style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.65)", zIndex: 60, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 },
   },
     h("input", { ref: fileInputRef, type: "file", accept: "image/*", capture: "environment", onChange: handlePickFile, style: { display: "none" } }),
-    h("div", { style: { background: "#fff", borderRadius: 14, width: "100%", maxWidth: 480, maxHeight: "90vh", display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 20px 50px rgba(0,0,0,0.3)" } },
-      // Header
-      h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "13px 16px", borderBottom: `1px solid ${COLORS.border}`, flexShrink: 0 } },
-        h("div", { style: { display: "flex", alignItems: "center", gap: 8 } },
-          h("span", { style: { width: 30, height: 30, borderRadius: 8, background: "#EEF2FF", color: "#4338CA", display: "flex", alignItems: "center", justifyContent: "center" } }, h(Icon, { name: "camera", size: 17, color: "#4338CA" })),
-          h("div", null,
-            h("div", { style: { fontWeight: 800, fontSize: 15.5, color: COLORS.ink } }, "Foto Barang (AI)"),
-            h("div", { style: { fontSize: 11, color: COLORS.sub } }, "Jejerkan barang tanpa barcode, jepret 1 kali"),
+    h("div", { style: { background: "#fff", borderRadius: 14, width: "100%", maxWidth: 460, maxHeight: "92vh", display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 20px 50px rgba(0,0,0,0.32)" } },
+      h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "12px 15px", borderBottom: `1px solid ${COLORS.border}`, flexShrink: 0 } },
+        h("div", { style: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 } },
+          h("span", { style: { width: 30, height: 30, borderRadius: 8, background: "#EEF2FF", color: "#4338CA", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 } }, h(Icon, { name: "camera", size: 17, color: "#4338CA" })),
+          h("div", { style: { minWidth: 0 } },
+            h("div", { style: { fontWeight: 800, fontSize: 15, color: COLORS.ink } }, "Scan Foto Produk"),
+            h("div", { style: { fontSize: 11, color: COLORS.sub } }, "Cocokkan cepat dengan foto produk tersimpan"),
           ),
         ),
         h("button", { type: "button", onClick: () => { stopCamera(); onClose(); }, "aria-label": "Tutup", style: { background: "none", border: "none", padding: 4, cursor: "pointer", display: "flex" } }, h(Icon, { name: "x", size: 20, color: COLORS.sub })),
       ),
 
-      // Body
-      h("div", { style: { padding: 14, overflowY: "auto", flex: 1, minHeight: 0 } },
-        phase === "camera" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 10 } },
-          h("div", { style: { position: "relative", borderRadius: 12, overflow: "hidden", background: "#111827", aspectRatio: "4 / 3", display: "flex", alignItems: "center", justifyContent: "center" } },
-            h("video", { ref: videoRef, playsInline: true, muted: true, style: { width: "100%", height: "100%", objectFit: "cover", display: camError ? "none" : "block" } }),
-            !camError ? h("div", { style: { position: "absolute", inset: 12, border: "2px dashed rgba(255,255,255,0.55)", borderRadius: 10, pointerEvents: "none" } }) : null,
-            camError ? h("div", { style: { padding: 18, color: "#E5E7EB", textAlign: "center", fontSize: 13, lineHeight: 1.5 } }, camError)
-              : !camReady ? h("div", { style: { position: "absolute", color: "#fff", fontSize: 13, background: "rgba(0,0,0,0.45)", padding: "6px 12px", borderRadius: 8 } }, "Membuka kamera...") : null,
-          ),
-          h("div", { style: { fontSize: 12, color: COLORS.sub, textAlign: "center", lineHeight: 1.4 } },
-            "Susun barang berdampingan agar kemasan terlihat jelas & tidak saling menumpuk."),
-          camError ? h("button", {
-            type: "button",
-            "data-testid": "foto-ai-file-btn",
-            onClick: () => fileInputRef.current && fileInputRef.current.click(),
-            style: { width: "100%", padding: "13px 16px", borderRadius: 10, border: "none", background: "#4F46E5", color: "#fff", fontSize: 15, fontWeight: 800, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8 },
-          }, h(Icon, { name: "camera", size: 18, color: "#fff" }), "Ambil dari Kamera HP / Galeri")
+      h("div", { style: { padding: 12, overflowY: "auto", flex: 1, minHeight: 0, display: "flex", flexDirection: "column", gap: 10 } },
+        photoProducts.length === 0
+          ? h("div", {
+              "data-testid": "scan-foto-empty",
+              style: { background: "#FEF3C7", border: "1px solid #FDE68A", borderRadius: 10, padding: 16, color: "#92400E", fontSize: 13, lineHeight: 1.5, textAlign: "center" },
+            },
+              h("div", { style: { fontWeight: 800, marginBottom: 4 } }, "Belum ada foto produk tersimpan"),
+              h("div", null, "Tambahkan foto dulu saat tambah/ubah barang di menu Stok. Foto yang sama langsung tampil di kartu produk dan otomatis bisa di-scan di sini."),
+            )
           : h(React.Fragment, null,
-              h("button", {
-                type: "button",
-                "data-testid": "foto-ai-capture-btn",
-                disabled: !camReady,
-                onClick: handleCaptureVideo,
-                style: { width: "100%", padding: "13px 16px", borderRadius: 10, border: "none", background: "#4F46E5", color: "#fff", fontSize: 15, fontWeight: 800, cursor: camReady ? "pointer" : "default", opacity: camReady ? 1 : 0.5, display: "flex", alignItems: "center", justifyContent: "center", gap: 8 },
-              }, h(Icon, { name: "camera", size: 18, color: "#fff" }), "Jepret & Scan AI"),
-              h("button", {
-                type: "button",
-                "data-testid": "foto-ai-file-btn",
-                onClick: () => fileInputRef.current && fileInputRef.current.click(),
-                style: { width: "100%", padding: "10px 14px", borderRadius: 10, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontSize: 13, fontWeight: 700, cursor: "pointer" },
-              }, "Ambil dari Kamera HP / Galeri"),
-            ),
-        ) : null,
-
-        phase === "analyzing" ? h("div", { style: { display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: "8px 0" } },
-          snapshotUrl ? h("img", { src: snapshotUrl, alt: "Foto barang", style: { width: "100%", maxHeight: 230, objectFit: "cover", borderRadius: 10, border: `1px solid ${COLORS.border}` } }) : null,
-          h("div", { style: { display: "flex", alignItems: "center", gap: 8, color: "#4338CA", fontWeight: 800, fontSize: 14, padding: "8px 0" } },
-            h(Icon, { name: "refreshcw", size: 17, color: "#4338CA" }),
-            "AI sedang mengenali & menghitung barang..."),
-          h("div", { style: { fontSize: 12, color: COLORS.sub, textAlign: "center" } }, "Mohon tunggu beberapa detik."),
-        ) : null,
-
-        phase === "error" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 12 } },
-          snapshotUrl ? h("img", { src: snapshotUrl, alt: "Foto barang", style: { width: "100%", maxHeight: 190, objectFit: "cover", borderRadius: 10, border: `1px solid ${COLORS.border}` } }) : null,
-          h("div", {
-            "data-testid": "foto-ai-error",
-            style: { background: "#FEF2F2", border: "1px solid #FECACA", color: "#991B1B", borderRadius: 10, padding: 12, fontSize: 13, lineHeight: 1.5, fontWeight: 600 },
-          }, errorMsg),
-          h("div", { style: { display: "flex", gap: 8 } },
-            h("button", { type: "button", onClick: () => setPhase("camera"), style: { flex: 1, padding: "11px 0", borderRadius: 9, border: "none", background: "#4F46E5", color: "#fff", fontWeight: 700, fontSize: 13.5, cursor: "pointer" } }, "Foto Ulang"),
-            h("button", { type: "button", onClick: () => { stopCamera(); onClose(); }, style: { flex: 1, padding: "11px 0", borderRadius: 9, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontWeight: 700, fontSize: 13.5, cursor: "pointer" } }, "Tutup"),
-          ),
-        ) : null,
-
-        phase === "review" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 10 } },
-          // Mini snapshot header
-          h("div", { style: { display: "flex", alignItems: "center", gap: 10, background: COLORS.bg, borderRadius: 10, padding: 8 } },
-            snapshotUrl ? h("img", { src: snapshotUrl, alt: "Hasil jepret", onClick: () => setShowZoom((z) => !z), style: { width: 58, height: 48, objectFit: "cover", borderRadius: 7, cursor: "pointer", flexShrink: 0, border: `1px solid ${COLORS.border}` } }) : null,
-            h("div", { style: { flex: 1, minWidth: 0 } },
-              h("div", { style: { fontSize: 13, fontWeight: 800, color: COLORS.ink } }, `Terdeteksi ${detections.length} jenis produk`),
-              h("div", { style: { fontSize: 11.5, color: COLORS.sub } }, "Cek centang & jumlah sebelum masuk keranjang."),
-            ),
-            h("button", { type: "button", onClick: () => setPhase("camera"), style: { padding: "6px 10px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: "#fff", fontSize: 11.5, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" } }, "Foto Ulang"),
-          ),
-          showZoom && snapshotUrl ? h("img", { src: snapshotUrl, alt: "Zoom foto", onClick: () => setShowZoom(false), style: { width: "100%", borderRadius: 10, border: `1px solid ${COLORS.border}`, cursor: "pointer" } }) : null,
-
-          detections.length === 0
-            ? h("div", { style: { padding: "18px 12px", textAlign: "center", background: "#FEF3C7", border: "1px solid #FDE68A", borderRadius: 10, color: "#92400E", fontSize: 13, fontWeight: 600 } },
-                "Belum ada produk katalog yang cocok di foto ini. Coba foto lebih dekat & terang, atau cari manual di bawah.")
-            : h("div", { style: { display: "flex", flexDirection: "column", gap: 7 } },
-                detections.map((it) => {
-                  const cm = confMeta(it.confidence);
-                  const photo = photos && photos[it.productId];
-                  return h("div", {
-                    key: it.productId,
-                    "data-testid": `foto-ai-item-${it.productId}`,
-                    style: { display: "flex", alignItems: "center", gap: 9, padding: "9px 10px", borderRadius: 10, background: it.checked ? "#fff" : "#FFFBEB", border: `1.5px solid ${it.checked ? cm.border : "#F59E0B"}` },
-                  },
-                    h("input", {
-                      type: "checkbox",
-                      checked: !!it.checked,
-                      onChange: () => toggleItem(it.productId),
-                      style: { width: 18, height: 18, accentColor: COLORS.teal, flexShrink: 0, cursor: "pointer" },
-                    }),
-                    photo
-                      ? h("img", { src: thumbUrl(photo, 96), onError: fotoFallback(photo), alt: "", style: { width: 34, height: 34, borderRadius: 6, objectFit: "cover", flexShrink: 0 } })
-                      : h("div", { style: { width: 34, height: 34, borderRadius: 6, background: COLORS.bg, color: COLORS.sub, display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 800, flexShrink: 0 } }, (it.name || "?").slice(0, 2).toUpperCase()),
-                    h("div", { style: { flex: 1, minWidth: 0 } },
-                      h("div", { style: { fontSize: 13, fontWeight: 700, color: COLORS.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, it.name),
-                      h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 2 } },
-                        h("span", { style: { fontSize: 11.5, color: COLORS.teal, fontWeight: 700 } }, rupiah(it.price)),
-                        h("span", { style: { fontSize: 10, fontWeight: 700, padding: "1px 6px", borderRadius: 4, background: cm.bg, color: cm.fg } }, cm.label),
-                      ),
-                      it.note ? h("div", { style: { fontSize: 10.5, color: "#92400E", marginTop: 2 } }, it.note) : null,
-                    ),
-                    h("div", { style: { display: "flex", alignItems: "center", gap: 4, flexShrink: 0 } },
-                      h("button", { type: "button", onClick: () => stepQty(it.productId, -1), style: { width: 26, height: 26, borderRadius: 6, border: `1px solid ${COLORS.border}`, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" } }, h(Icon, { name: "minus", size: 12 })),
-                      h("span", { style: { minWidth: 20, textAlign: "center", fontSize: 13, fontWeight: 800 } }, it.qty),
-                      h("button", { type: "button", onClick: () => stepQty(it.productId, 1), style: { width: 26, height: 26, borderRadius: 6, border: `1px solid ${COLORS.border}`, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" } }, h(Icon, { name: "plus", size: 12 })),
-                    ),
-                  );
-                }),
+              h("div", { style: { position: "relative", borderRadius: 12, overflow: "hidden", background: "#0F172A", aspectRatio: "4 / 3", display: "flex", alignItems: "center", justifyContent: "center" } },
+                snapshotUrl
+                  ? h("img", { src: snapshotUrl, alt: "Foto scan", style: { width: "100%", height: "100%", objectFit: "cover" } })
+                  : h("video", { ref: videoRef, playsInline: true, muted: true, style: { width: "100%", height: "100%", objectFit: "cover", display: camError ? "none" : "block" } }),
+                (!snapshotUrl && !camError) ? h("div", {
+                  style: { position: "absolute", width: "68%", aspectRatio: "1", border: "2.5px dashed rgba(255,255,255,0.8)", borderRadius: 14, boxShadow: "0 0 0 999px rgba(0,0,0,0.22)", pointerEvents: "none" },
+                }) : null,
+                (!snapshotUrl && camError) ? h("div", { style: { padding: 16, color: "#E2E8F0", textAlign: "center", fontSize: 12.5, lineHeight: 1.5 } }, camError)
+                  : (!snapshotUrl && !camReady) ? h("div", { style: { position: "absolute", color: "#fff", fontSize: 12.5, background: "rgba(0,0,0,0.5)", padding: "5px 11px", borderRadius: 8 } }, "Membuka kamera...") : null,
+                snapshotUrl ? h("button", {
+                  type: "button",
+                  onClick: () => { setSnapshotUrl(""); setMatches([]); if (!camReady && !camError) startCamera(); },
+                  style: { position: "absolute", top: 8, right: 8, padding: "5px 10px", borderRadius: 8, border: "none", background: "rgba(0,0,0,0.68)", color: "#fff", fontSize: 11.5, fontWeight: 700, cursor: "pointer" },
+                }, "Ulangi Kamera") : null,
               ),
 
-          unmatched.length > 0 ? h("div", { style: { background: "#F8FAFC", border: `1px solid ${COLORS.border}`, borderRadius: 9, padding: "8px 10px", fontSize: 11.5, color: COLORS.sub, lineHeight: 1.45 } },
-            h("strong", { style: { color: COLORS.ink } }, "Belum cocok di katalog: "),
-            unmatched.map((u) => `${u.label}${u.qty > 1 ? ` (×${u.qty})` : ""}`).join(", ")) : null,
+              (!indexState.ready && indexState.total > 0)
+                ? h("div", { style: { background: "#EEF2FF", border: "1px solid #C7D2FE", color: "#3730A3", borderRadius: 8, padding: "7px 10px", fontSize: 12, fontWeight: 700, textAlign: "center" } },
+                    `Menyiapkan ${indexState.done}/${indexState.total} foto produk (sekali saja)...`)
+                : h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5, color: COLORS.sub } },
+                    h("span", null, `${Math.max(0, indexState.done - indexState.failed)} foto produk siap dicocokkan${indexState.failed > 0 ? ` (${indexState.failed} link eksternal tidak terbaca)` : ""}`),
+                    addedCount > 0 ? h("span", {
+                      "data-testid": "scan-foto-added-badge",
+                      style: { background: "#DCFCE7", color: "#166534", fontWeight: 800, padding: "2px 8px", borderRadius: 6, whiteSpace: "nowrap" },
+                    }, `✓ ${addedCount} masuk`) : null,
+                  ),
 
-          // Quick inline search to add missed item
-          h("div", { style: { borderTop: `1px solid ${COLORS.border}`, paddingTop: 9 } },
-            h("div", { style: { position: "relative" } },
-              h(Icon, { name: "search", size: 14, style: { position: "absolute", left: 10, top: 10 }, color: COLORS.sub }),
-              h("input", {
-                type: "text",
-                value: addSearch,
-                onChange: (e) => setAddSearch(e.target.value),
-                placeholder: "+ Ada barang terlewat? Cari nama produk...",
-                style: { width: "100%", padding: "7px 10px 7px 30px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 12.5, boxSizing: "border-box" },
-              }),
+              validMatches.length > 0
+                ? h("div", { style: { display: "flex", flexDirection: "column", gap: 7 } },
+                    validMatches.map((m, idx) => {
+                      const p = m.product;
+                      const photo = photos && photos[p.id];
+                      const isTop = idx === 0 && m.confident;
+                      return h("div", {
+                        key: p.id,
+                        "data-testid": `scan-foto-match-${p.id}`,
+                        style: {
+                          display: "flex", alignItems: "center", gap: 9, padding: "8px 10px", borderRadius: 10,
+                          background: isTop ? "#F0FDF4" : "#fff",
+                          border: isTop ? "2px solid #16A34A" : `1px solid ${COLORS.border}`,
+                        },
+                      },
+                        photo
+                          ? h("img", { src: thumbUrl(photo, 96), onError: fotoFallback(photo), alt: "", style: { width: 44, height: 44, borderRadius: 8, objectFit: "cover", flexShrink: 0, border: `1px solid ${COLORS.border}` } })
+                          : h("div", { style: { width: 44, height: 44, borderRadius: 8, background: COLORS.bg, flexShrink: 0 } }),
+                        h("div", { style: { flex: 1, minWidth: 0 } },
+                          h("div", { style: { fontSize: 13.5, fontWeight: 800, color: COLORS.ink, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.name),
+                          h("div", { style: { display: "flex", alignItems: "center", gap: 6, marginTop: 2, flexWrap: "wrap" } },
+                            h("span", { style: { fontSize: 12, fontWeight: 700, color: COLORS.teal } }, p.variablePrice ? "Harga bebas" : rupiah(p.price)),
+                            h("span", {
+                              style: {
+                                fontSize: 10.5, fontWeight: 800, padding: "1px 6px", borderRadius: 4,
+                                background: isTop ? "#DCFCE7" : "#F1F5F9",
+                                color: isTop ? "#166534" : "#475569",
+                              },
+                            }, isTop ? `Cocok ${m.score}%` : `${m.score}%`),
+                          ),
+                        ),
+                        h("button", {
+                          type: "button",
+                          "data-testid": `scan-foto-add-${p.id}`,
+                          onClick: () => handleAddMatch(p),
+                          style: {
+                            padding: "9px 12px", borderRadius: 8, border: "none",
+                            background: isTop ? "#16A34A" : COLORS.teal,
+                            color: "#fff", fontSize: 12.5, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap", flexShrink: 0,
+                          },
+                        }, "+ Tambah"),
+                      );
+                    }),
+                  )
+                : (camReady || snapshotUrl)
+                  ? h("div", { style: { textAlign: "center", padding: "10px 8px", fontSize: 12.5, color: COLORS.sub, background: COLORS.bg, borderRadius: 9 } },
+                      "Arahkan 1 barang ke dalam kotak supaya kemasan terlihat jelas & terang.")
+                  : null,
+
+              h("button", {
+                type: "button",
+                "data-testid": "scan-foto-file-btn",
+                onClick: () => fileInputRef.current && fileInputRef.current.click(),
+                style: {
+                  width: "100%", padding: camError ? "13px 16px" : "10px 14px", borderRadius: 10,
+                  border: camError ? "none" : `1px solid ${COLORS.border}`,
+                  background: camError ? "#4F46E5" : "#fff",
+                  color: camError ? "#fff" : COLORS.ink,
+                  fontSize: camError ? 14.5 : 13, fontWeight: camError ? 800 : 700, cursor: "pointer",
+                  display: "flex", alignItems: "center", justifyContent: "center", gap: 8,
+                },
+              }, camError ? h(Icon, { name: "camera", size: 17, color: "#fff" }) : null, "Ambil dari Kamera HP / Galeri"),
             ),
-            manualCandidates.length > 0 ? h("div", { style: { display: "flex", flexDirection: "column", gap: 4, marginTop: 6 } },
-              manualCandidates.map((p) => h("button", {
-                key: p.id, type: "button", onClick: () => addManualFromSearch(p),
-                style: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 9px", borderRadius: 7, border: `1px solid ${COLORS.border}`, background: "#fff", cursor: "pointer", fontSize: 12.5, textAlign: "left" },
-              },
-                h("span", { style: { fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, `+ ${p.name}`),
-                h("span", { style: { color: COLORS.teal, fontWeight: 700, flexShrink: 0, marginLeft: 8 } }, rupiah(p.price)),
-              )),
-            ) : null,
-          ),
-        ) : null,
       ),
 
-      // Footer for review phase
-      phase === "review" ? h("div", { style: { padding: "10px 14px", borderTop: `1px solid ${COLORS.border}`, background: "#fff", flexShrink: 0 } },
+      h("div", { style: { padding: "10px 12px", borderTop: `1px solid ${COLORS.border}`, background: "#fff", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexShrink: 0 } },
+        h("div", { style: { fontSize: 12, color: COLORS.sub, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+          lastAddedName ? `Terakhir: ${lastAddedName}` : "Sekali tap untuk masuk keranjang"),
         h("button", {
           type: "button",
-          "data-testid": "foto-ai-add-cart-btn",
-          disabled: checkedItems.length === 0,
-          onClick: handleConfirmAdd,
-          style: { width: "100%", padding: "12px 14px", borderRadius: 10, border: "none", background: COLORS.teal, color: "#fff", fontSize: 14, fontWeight: 800, cursor: checkedItems.length > 0 ? "pointer" : "default", opacity: checkedItems.length > 0 ? 1 : 0.45 },
-        }, checkedItems.length > 0 ? `Masukkan ${totalCheckedQty} Barang (${rupiah(totalCheckedRp)})` : "Centang minimal 1 barang"),
-      ) : null,
+          onClick: () => { stopCamera(); onClose(); },
+          style: { padding: "9px 16px", borderRadius: 9, border: "none", background: COLORS.teal, color: "#fff", fontSize: 13, fontWeight: 800, cursor: "pointer", whiteSpace: "nowrap" },
+        }, "Selesai"),
+      ),
     ),
   );
 }
@@ -11700,7 +11796,7 @@ const SID_BTN_DEFAULT = [
   { id: "hold", label: "HOLD (F6)", visible: true },
   { id: "kosongkan", label: "KOSONGKAN", visible: true },
   { id: "kamera", label: "KAMERA", visible: true },
-  { id: "fotoAi", label: "FOTO AI", visible: true },
+  { id: "scanFoto", label: "SCAN FOTO", visible: true },
   { id: "tambahBarang", label: "+ BARANG", visible: true },
   { id: "manual", label: "MANUAL (F3)", visible: true },
   { id: "masukKeluar", label: "MASUK / KELUAR (F4)", visible: true },
@@ -14515,6 +14611,7 @@ function KasirAWStore() {
       if (dataUrlOrNull) chunk[id] = dataUrlOrNull; else delete chunk[id];
       await window.storage.set(key, JSON.stringify(chunk));
       setPhotos((prev) => { const next = { ...prev }; if (dataUrlOrNull) next[id] = dataUrlOrNull; else delete next[id]; return next; });
+      vmWarmupProductPhoto(id, dataUrlOrNull).catch(() => {});
     } catch (e) { setStorageError(true); }
   };
 
@@ -14650,46 +14747,10 @@ function KasirAWStore() {
       return [...prev, buildCartLineFromProduct(product, isSaldo ? null : satuan)];
     });
   };
-  const addBulkAiDetectionsToCart = (items) => {
-    const list = Array.isArray(items) ? items : [];
-    if (list.length === 0) return;
-    const byId = new Map((products || []).map((p) => [p.id, p]));
-    let addedCount = 0;
-    let skippedVar = 0;
-    setCart((prev) => {
-      const next = prev.map((l) => ({ ...l }));
-      for (const det of list) {
-        const product = byId.get(det.productId);
-        if (!product) continue;
-        if (product.variablePrice) { skippedVar += 1; continue; }
-        const qtyToAdd = Math.min(99, Math.max(1, Math.round(Number(det.qty) || 1)));
-        const isSaldo = product.jenisSaldo === "topup" || product.jenisSaldo === "tariktunai";
-        const maxAvail = effectiveStock(product);
-        const idx = next.findIndex((l) => l.id === product.id && l.satuanId === null && !l.variable);
-        if (idx >= 0) {
-          const curQty = next[idx].qty;
-          const cap = (!isSaldo && product.trackStock && !canOversell(product)) ? Math.max(curQty, maxAvail) : curQty + qtyToAdd;
-          const newQty = Math.min(cap, curQty + qtyToAdd);
-          if (newQty > curQty) {
-            addedCount += (newQty - curQty);
-            next[idx] = { ...next[idx], qty: newQty, price: (isSaldo || next[idx].priceEdited) ? next[idx].price : effectiveUnitPrice(product, newQty) };
-          }
-        } else {
-          const cap = (!isSaldo && product.trackStock && !canOversell(product)) ? Math.max(0, maxAvail) : qtyToAdd;
-          const finalQty = Math.min(cap, qtyToAdd);
-          if (finalQty <= 0) continue;
-          const line = buildCartLineFromProduct(product, null);
-          next.push({ ...line, qty: finalQty, price: isSaldo ? line.price : effectiveUnitPrice(product, finalQty) });
-          addedCount += finalQty;
-        }
-      }
-      return next;
-    });
-    if (addedCount > 0) {
-      notifyCatatan(`${addedCount} barang dari Foto AI masuk ke keranjang${skippedVar > 0 ? ` (${skippedVar} harga bebas dilewati)` : ""}!`);
-    } else if (skippedVar > 0) {
-      notifyCatatan("Barang harga bebas perlu dimasukkan manual lewat tap produk.");
-    }
+  const addVisualScanProductToCart = (product) => {
+    if (!product) return;
+    addToCart(product, null);
+    notifyCatatan(`${product.name} masuk ke keranjang!`);
   };
   // Guard anti-dobel scan: kalau kode yang sama kebaca lewat 2 jalur (auto-detect saat mengetik
   // & tombol Enter dari scanner) dalam waktu berdekatan, cuma diproses sekali. Ini yang bikin
@@ -16077,14 +16138,14 @@ function KasirAWStore() {
               hold: h("button", { key: "hold", onClick: () => setShowParked(true), disabled: parkedList.length === 0, style: { ...cb, ...(parkedList.length === 0 ? cbOff : {}) } }, `HOLD (F6) ${parkedList.length}`),
               kosongkan: h("button", { key: "kosongkan", onClick: clearCart, disabled: !adaBarang, style: { ...cb, ...(!adaBarang ? cbOff : {}) } }, "KOSONGKAN"),
               kamera: h("button", { key: "kamera", onClick: () => { setScanError(null); setShowScanner(true); }, style: cb }, "KAMERA"),
-              fotoAi: h("button", {
-                key: "fotoAi",
+              scanFoto: h("button", {
+                key: "scanFoto",
                 type: "button",
-                "data-testid": "sid-btn-foto-ai",
+                "data-testid": "sid-btn-scan-foto",
                 onClick: () => setShowFotoAiScan(true),
-                title: "Foto banyak barang tanpa barcode sekaligus dengan AI",
+                title: "Scan barang dengan kamera & cocokkan cepat dengan foto produk tersimpan",
                 style: { ...cb, background: "linear-gradient(#6366F1,#4338CA)", border: "1px solid #312E81", color: "#fff" },
-              }, "FOTO AI"),
+              }, "SCAN FOTO"),
               tambahBarang: h("button", { key: "tambahBarang", onClick: openNewProduct, style: cb }, "+ BARANG"),
               manual: h("button", { key: "manual", type: "button", onClick: () => setShowManualItem(true), title: "Input Barang Manual (Nama, Harga Jual, Modal/HPP) tanpa daftar produk (F3)", style: { ...cb, background: "linear-gradient(#FFE59A,#E3A91C)", border: "1px solid #8A6008", color: "#2D1E00" } }, "MANUAL (F3)"),
               masukKeluar: h("button", {
@@ -16375,13 +16436,13 @@ function KasirAWStore() {
             h("button", { onClick: () => { setScanError(null); setShowScanner(true); }, style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: "none", background: COLORS.teal, color: "#fff", display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" } }, h(Icon, { name: "scanline", size: 18 }), " Kamera"),
             h("button", {
               type: "button",
-              "data-testid": "kasir-btn-foto-ai",
+              "data-testid": "kasir-btn-scan-foto",
               onClick: () => setShowFotoAiScan(true),
-              title: "Foto banyak barang sekaligus (tanpa barcode) — dikenali otomatis oleh AI",
-              style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: "none", background: "#4F46E5", color: "#fff", display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" },
-            }, h(Icon, { name: "camera", size: 18, color: "#fff" }), " Foto AI"),
-            h("button", { onClick: openNewProduct, title: "Tambah barang baru tanpa pindah tab", style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, display: "flex", alignItems: "center", gap: 6, fontSize: 14, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" } }, h(Icon, { name: "plus", size: 18 }), " Barang"),
-            !isStandalone ? h("button", { onClick: toggleFullscreen, title: isFs ? "Keluar dari layar penuh" : "Layar penuh: lebih lebar, bar browser disembunyikan", style: { padding: "0 16px", minHeight: 48, borderRadius: 10, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontSize: 14, fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer" } }, isFs ? "Keluar Layar Penuh" : "Layar Penuh") : null,
+              title: "Scan barang dengan kamera & cocokkan cepat dengan foto produk tersimpan",
+              style: { padding: "0 12px", minHeight: 46, borderRadius: 10, border: "none", background: "#4F46E5", color: "#fff", display: "flex", alignItems: "center", gap: 6, fontSize: 13.5, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" },
+            }, h(Icon, { name: "camera", size: 17, color: "#fff" }), " Scan Foto"),
+            h("button", { onClick: openNewProduct, title: "Tambah barang baru tanpa pindah tab", style: { padding: "0 12px", minHeight: 46, borderRadius: 10, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, display: "flex", alignItems: "center", gap: 5, fontSize: 13.5, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" } }, h(Icon, { name: "plus", size: 17 }), " Barang"),
+            !isStandalone ? h("button", { onClick: toggleFullscreen, title: isFs ? "Keluar dari layar penuh" : "Layar penuh: lebih lebar, bar browser disembunyikan", style: { padding: "0 12px", minHeight: 46, borderRadius: 10, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontSize: 13.5, fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer" } }, isFs ? "Keluar Penuh" : "Layar Penuh") : null,
           ),
           notFoundMsg ? h("div", { style: { display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", background: "#FBEAE8", color: COLORS.danger, borderRadius: 8, padding: "6px 10px", fontSize: 12.5, marginBottom: 8 } },
             h("span", null, `Barang/barcode "${notFoundMsg}" tidak ditemukan.`),
@@ -16618,10 +16679,10 @@ function KasirAWStore() {
           ),
     ) : null,
 
-    showFotoAiScan ? h(FotoAiScanModal, {
+    showFotoAiScan ? h(FotoVisualScanModal, {
       products,
       photos,
-      onAddBulk: addBulkAiDetectionsToCart,
+      onAddProduct: addVisualScanProductToCart,
       onClose: () => setShowFotoAiScan(false),
     }) : null,
   );
