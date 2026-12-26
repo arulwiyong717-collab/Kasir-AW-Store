@@ -11700,6 +11700,7 @@ const SID_BTN_DEFAULT = [
   { id: "hold", label: "HOLD (F6)", visible: true },
   { id: "kosongkan", label: "KOSONGKAN", visible: true },
   { id: "kamera", label: "KAMERA", visible: true },
+  { id: "fotoAi", label: "FOTO AI", visible: true },
   { id: "tambahBarang", label: "+ BARANG", visible: true },
   { id: "manual", label: "MANUAL (F3)", visible: true },
   { id: "masukKeluar", label: "MASUK / KELUAR (F4)", visible: true },
@@ -16076,6 +16077,14 @@ function KasirAWStore() {
               hold: h("button", { key: "hold", onClick: () => setShowParked(true), disabled: parkedList.length === 0, style: { ...cb, ...(parkedList.length === 0 ? cbOff : {}) } }, `HOLD (F6) ${parkedList.length}`),
               kosongkan: h("button", { key: "kosongkan", onClick: clearCart, disabled: !adaBarang, style: { ...cb, ...(!adaBarang ? cbOff : {}) } }, "KOSONGKAN"),
               kamera: h("button", { key: "kamera", onClick: () => { setScanError(null); setShowScanner(true); }, style: cb }, "KAMERA"),
+              fotoAi: h("button", {
+                key: "fotoAi",
+                type: "button",
+                "data-testid": "sid-btn-foto-ai",
+                onClick: () => setShowFotoAiScan(true),
+                title: "Foto banyak barang tanpa barcode sekaligus dengan AI",
+                style: { ...cb, background: "linear-gradient(#6366F1,#4338CA)", border: "1px solid #312E81", color: "#fff" },
+              }, "FOTO AI"),
               tambahBarang: h("button", { key: "tambahBarang", onClick: openNewProduct, style: cb }, "+ BARANG"),
               manual: h("button", { key: "manual", type: "button", onClick: () => setShowManualItem(true), title: "Input Barang Manual (Nama, Harga Jual, Modal/HPP) tanpa daftar produk (F3)", style: { ...cb, background: "linear-gradient(#FFE59A,#E3A91C)", border: "1px solid #8A6008", color: "#2D1E00" } }, "MANUAL (F3)"),
               masukKeluar: h("button", {
