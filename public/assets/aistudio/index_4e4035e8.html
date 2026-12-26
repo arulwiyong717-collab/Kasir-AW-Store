@@ -6175,6 +6175,357 @@ function CatatUtangModal({ customers, onClose, onSubmit }) {
   );
 }
 
+// =============================================================================
+// Helper murni & QuickPiutangModal — akses cepat daftar & pelunasan piutang langsung
+// dari tab Kasir tanpa pindah menu (tidak masuk keranjang jualan supaya omzet/stok aman).
+// =============================================================================
+function entrySisaPiutang(entry) {
+  if (!entry || entry.paid) return 0;
+  const dibayar = (entry.pembayaran || []).reduce((s, x) => s + (Number(x.jumlah) || 0), 0);
+  return Math.max(0, Math.round((Number(entry.total) || 0) - dibayar));
+}
+
+function groupPiutangList(list, customers, today, soonDate) {
+  const safeList = Array.isArray(list) ? list : [];
+  const safeCustomers = Array.isArray(customers) ? customers : [];
+  const soon = soonDate || localDateStr(new Date(Date.now() + 3 * 86400000));
+  const map = new Map();
+  safeList.forEach((p) => {
+    if (!p) return;
+    const rawName = String(p.name || "").trim();
+    const key = p.customerId || `nama:${rawName.toLowerCase()}`;
+    if (!map.has(key)) {
+      map.set(key, { key, nama: rawName || "Pelanggan", noHp: p.customerPhone || "", customerId: p.customerId || null, entries: [] });
+    }
+    const g = map.get(key);
+    g.entries.push(p);
+    if (p.customerPhone && !g.noHp) g.noHp = p.customerPhone;
+  });
+  const groups = Array.from(map.values()).map((g) => {
+    const matchedCust = g.customerId
+      ? safeCustomers.find((c) => c.id === g.customerId)
+      : safeCustomers.find((c) => String(c.nama || "").trim().toLowerCase() === g.nama.toLowerCase());
+    const jatuhTempo = matchedCust ? String(matchedCust.jatuhTempo || "") : "";
+    const unpaidEntries = g.entries
+      .filter((p) => entrySisaPiutang(p) > 0)
+      .sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+    const totalSisa = unpaidEntries.reduce((s, p) => s + entrySisaPiutang(p), 0);
+    const status = (totalSisa > 0 && jatuhTempo) ? (jatuhTempo < today ? "lewat" : jatuhTempo <= soon ? "dekat" : "ok") : "ok";
+    return { ...g, unpaidEntries, unpaidCount: unpaidEntries.length, jatuhTempo, totalSisa, status };
+  });
+  const rank = { lewat: 0, dekat: 1, ok: 2 };
+  groups.sort((a, b) => (rank[a.status] - rank[b.status]) || (b.totalSisa - a.totalSisa) || a.nama.localeCompare(b.nama));
+  const unpaidGroups = groups.filter((g) => g.totalSisa > 0);
+  const totalSisaAll = unpaidGroups.reduce((s, g) => s + g.totalSisa, 0);
+  const lewatCount = unpaidGroups.filter((g) => g.status === "lewat").length;
+  return { groups, unpaidGroups, totalSisaAll, lewatCount };
+}
+
+function computePiutangFifoPlan(entries, amountInput) {
+  const remainingInput = Math.max(0, Math.round(Number(amountInput) || 0));
+  const belumLunas = (Array.isArray(entries) ? entries : [])
+    .filter((p) => p && !p.paid)
+    .sort((a, b) => new Date(a.time).getTime() - new Date(b.time).getTime());
+  const totalSisaSemua = belumLunas.reduce((s, p) => s + entrySisaPiutang(p), 0);
+  const totalDipakai = Math.min(remainingInput, totalSisaSemua);
+  let sisaBayar = totalDipakai;
+  const allocations = [];
+  for (const entry of belumLunas) {
+    if (sisaBayar <= 0) break;
+    const sudahDibayarSebelum = (entry.pembayaran || []).reduce((s, p) => s + (Number(p.jumlah) || 0), 0);
+    const sisaSebelum = Math.max(0, Math.round((Number(entry.total) || 0) - sudahDibayarSebelum));
+    if (sisaSebelum <= 0) continue;
+    const bayar = Math.min(sisaBayar, sisaSebelum);
+    sisaBayar -= bayar;
+    const isLunasPenuh = bayar >= sisaSebelum;
+    allocations.push({
+      entryId: entry.id,
+      bayar,
+      sudahDibayarSebelum,
+      sisaSebelum,
+      isLunasPenuh,
+      isPureFullPayment: isLunasPenuh && sudahDibayarSebelum === 0,
+    });
+  }
+  return { totalSisaSemua, totalDipakai, remainingAfter: Math.max(0, totalSisaSemua - totalDipakai), allocations };
+}
+
+function normalizePiutangPaymentMethod(method) {
+  const m = String(method || "").toLowerCase();
+  if (m === "transfer" || m === "digital" || m === "saldo" || m === "qris") return "transfer";
+  return "tunai";
+}
+
+function QuickPiutangModal({ list, customers, loading, onPayGrouped, onOpenCatatUtang, onClose }) {
+  const [selectedKey, setSelectedKey] = useState(null);
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState("utang"); // "utang" | "lewat" | "semua"
+  const [amount, setAmount] = useState("");
+  const [method, setMethod] = useState("tunai"); // "tunai" | "transfer"
+  const [paying, setPaying] = useState(false);
+  const [feedback, setFeedback] = useState("");
+  const today = todayStr();
+
+  const grouped = useMemo(() => groupPiutangList(list, customers, today), [list, customers, today]);
+  const { groups, unpaidGroups, totalSisaAll, lewatCount } = grouped;
+  const selectedGroup = selectedKey ? groups.find((g) => g.key === selectedKey) || null : null;
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === "Escape") onClose(); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const searchQ = search.trim().toLowerCase();
+  const basePool = filter === "lewat" ? unpaidGroups.filter((g) => g.status === "lewat") : filter === "semua" ? groups : unpaidGroups;
+  const visibleGroups = searchQ ? basePool.filter((g) => g.nama.toLowerCase().includes(searchQ)) : basePool;
+
+  const openCustomer = (g) => {
+    setSelectedKey(g.key);
+    setAmount("");
+    setFeedback("");
+  };
+
+  const handlePay = async (targetGroup, payAmt) => {
+    const amt = Math.round(Number(payAmt) || 0);
+    if (!targetGroup || amt <= 0 || paying) return;
+    setPaying(true);
+    setFeedback("");
+    const res = await onPayGrouped(targetGroup.entries, amt, method);
+    setPaying(false);
+    if (res && res.ok) {
+      setAmount("");
+      const metodeLabel = res.metode === "transfer" ? "Saldo Digital" : "Tunai (Laci)";
+      setFeedback(res.remaining <= 0
+        ? `Utang ${targetGroup.nama} lunas (${rupiah(res.paidAmount)} ke ${metodeLabel}).`
+        : `Pembayaran ${rupiah(res.paidAmount)} tercatat ke ${metodeLabel}. Sisa ${rupiah(res.remaining)}.`);
+    }
+  };
+
+  const fmtTgl = (d) => {
+    try { return new Date(d).toLocaleDateString("id-ID", { day: "2-digit", month: "short" }); }
+    catch (e) { return "-"; }
+  };
+
+  const previewAmt = Number(parseRibuan(amount)) || 0;
+  const previewPlan = selectedGroup && previewAmt > 0 ? computePiutangFifoPlan(selectedGroup.entries, previewAmt) : null;
+
+  const chipStyle = (active) => ({
+    padding: "5px 12px", borderRadius: 999, fontSize: 12, fontWeight: 700, whiteSpace: "nowrap", cursor: "pointer",
+    border: `1px solid ${active ? "#0284C7" : COLORS.border}`,
+    background: active ? "#0284C7" : "#fff",
+    color: active ? "#fff" : COLORS.ink,
+  });
+
+  const methodBtnStyle = (active) => ({
+    flex: 1, padding: "8px 10px", borderRadius: 8, fontSize: 12.5, fontWeight: 700, cursor: "pointer",
+    display: "flex", alignItems: "center", justifyContent: "center", gap: 6,
+    border: `1.5px solid ${active ? COLORS.teal : COLORS.border}`,
+    background: active ? "#E5F3EF" : "#fff",
+    color: active ? COLORS.tealDark : COLORS.ink,
+  });
+
+  return h("div", {
+    "data-testid": "quick-piutang-modal",
+    style: { position: "fixed", inset: 0, background: "rgba(0,0,0,0.48)", zIndex: 54, display: "flex", alignItems: "center", justifyContent: "center", padding: 14 },
+    onClick: (e) => { if (e.target === e.currentTarget) onClose(); },
+  },
+    h("div", { style: { background: "#fff", borderRadius: 14, width: "100%", maxWidth: 460, maxHeight: "88vh", display: "flex", flexDirection: "column", overflow: "hidden", boxShadow: "0 18px 44px rgba(0,0,0,0.22)" } },
+      // Header
+      h("div", { style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, padding: "14px 16px", borderBottom: `1px solid ${COLORS.border}`, flexShrink: 0 } },
+        selectedGroup
+          ? h("button", {
+              type: "button",
+              onClick: () => { setSelectedKey(null); setAmount(""); setFeedback(""); },
+              style: { display: "flex", alignItems: "center", gap: 6, background: "none", border: "none", padding: 0, cursor: "pointer", color: COLORS.ink, minWidth: 0 },
+            },
+              h(Icon, { name: "arrowleft", size: 18, color: COLORS.ink }),
+              h("div", { style: { textAlign: "left", minWidth: 0 } },
+                h("div", { style: { fontWeight: 800, fontSize: 15.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, selectedGroup.nama),
+                selectedGroup.noHp ? h("div", { style: { fontSize: 11.5, color: COLORS.sub } }, selectedGroup.noHp) : null,
+              ),
+            )
+          : h("div", { style: { display: "flex", alignItems: "center", gap: 8, minWidth: 0 } },
+              h(Icon, { name: "users", size: 18, color: "#0284C7" }),
+              h("div", { style: { fontWeight: 800, fontSize: 16, color: COLORS.ink } }, "Piutang Pelanggan"),
+            ),
+        h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexShrink: 0 } },
+          !selectedGroup ? h("button", {
+            type: "button",
+            "data-testid": "quick-piutang-add-btn",
+            onClick: onOpenCatatUtang,
+            style: { padding: "6px 10px", borderRadius: 8, border: `1px solid ${COLORS.gold}`, background: "#FFF6DB", color: "#6E4A00", fontSize: 12, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", gap: 4, whiteSpace: "nowrap" },
+          }, h(Icon, { name: "plus", size: 13, color: "#6E4A00" }), "Catat Utang") : null,
+          h("button", { type: "button", onClick: onClose, "aria-label": "Tutup", style: { background: "none", border: "none", padding: 4, cursor: "pointer", display: "flex" } }, h(Icon, { name: "x", size: 20, color: COLORS.sub })),
+        ),
+      ),
+
+      // Body
+      h("div", { style: { padding: 16, overflowY: "auto", flex: 1, minHeight: 0 } },
+        feedback ? h("div", {
+          "data-testid": "quick-piutang-feedback",
+          style: { background: "#E7F3E8", border: "1px solid #9AD3AE", color: "#14532D", borderRadius: 9, padding: "9px 11px", fontSize: 12.5, fontWeight: 700, marginBottom: 12, display: "flex", alignItems: "center", gap: 6 },
+        }, h(Icon, { name: "check", size: 15, color: "#14532D" }), feedback) : null,
+
+        loading
+          ? h("div", { style: { padding: 28, textAlign: "center", color: COLORS.sub, fontSize: 13 } }, "Memuat daftar piutang...")
+          : !selectedGroup
+            ? h(React.Fragment, null,
+                // Compact summary strip
+                h("div", { style: { background: totalSisaAll > 0 ? "#F0F9FF" : "#E7F3E8", border: `1px solid ${totalSisaAll > 0 ? "#BAE6FD" : "#A7F3D0"}`, borderRadius: 10, padding: "10px 12px", marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" } },
+                  h("div", null,
+                    h("div", { style: { fontSize: 11.5, color: COLORS.sub, fontWeight: 600 } }, "Total Belum Lunas"),
+                    h("div", { style: { fontSize: 19, fontWeight: 800, color: totalSisaAll > 0 ? "#0369A1" : COLORS.teal } }, rupiah(totalSisaAll)),
+                  ),
+                  h("div", { style: { textAlign: "right", fontSize: 12, color: COLORS.sub } },
+                    h("div", { style: { fontWeight: 700, color: COLORS.ink } }, `${unpaidGroups.length} pelanggan`),
+                    lewatCount > 0 ? h("div", { style: { color: COLORS.danger, fontWeight: 700, fontSize: 11.5 } }, `${lewatCount} lewat tempo`) : null,
+                  ),
+                ),
+
+                // Search
+                h("div", { style: { position: "relative", marginBottom: 10 } },
+                  h(Icon, { name: "search", size: 15, style: { position: "absolute", left: 10, top: 10 }, color: COLORS.sub }),
+                  h("input", {
+                    type: "text",
+                    value: search,
+                    onChange: (e) => setSearch(e.target.value),
+                    placeholder: "Cari nama pelanggan...",
+                    style: { width: "100%", padding: "8px 30px 8px 32px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 13.5, boxSizing: "border-box" },
+                  }),
+                  search ? h("button", { type: "button", onClick: () => setSearch(""), style: { position: "absolute", right: 7, top: 7, width: 20, height: 20, borderRadius: 999, border: "none", background: COLORS.border, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer" } }, h(Icon, { name: "x", size: 11 })) : null,
+                ),
+
+                // Filter chips
+                h("div", { style: { display: "flex", gap: 6, marginBottom: 12, overflowX: "auto" } },
+                  h("button", { type: "button", onClick: () => setFilter("utang"), style: chipStyle(filter === "utang") }, `Masih Utang (${unpaidGroups.length})`),
+                  lewatCount > 0 ? h("button", { type: "button", onClick: () => setFilter("lewat"), style: chipStyle(filter === "lewat") }, `Lewat Tempo (${lewatCount})`) : null,
+                  groups.length > unpaidGroups.length ? h("button", { type: "button", onClick: () => setFilter("semua"), style: chipStyle(filter === "semua") }, `Semua (${groups.length})`) : null,
+                ),
+
+                // Customer list
+                visibleGroups.length === 0
+                  ? h("div", { style: { padding: "24px 12px", textAlign: "center", color: COLORS.sub, fontSize: 13, background: COLORS.bg, borderRadius: 10 } },
+                      searchQ ? `Tidak ada pelanggan bernama "${search.trim()}".` : "Tidak ada pelanggan yang belum lunas.")
+                  : h("div", { style: { display: "flex", flexDirection: "column", gap: 7 } },
+                      visibleGroups.map((g) => {
+                        const lewat = g.status === "lewat", dekat = g.status === "dekat";
+                        return h("button", {
+                          key: g.key,
+                          type: "button",
+                          "data-testid": `quick-piutang-row-${g.key}`,
+                          onClick: () => openCustomer(g),
+                          style: {
+                            display: "flex", alignItems: "center", gap: 10, width: "100%", textAlign: "left", cursor: "pointer",
+                            background: lewat ? "#FDF3F2" : "#fff",
+                            border: lewat ? `1.5px solid ${COLORS.danger}` : dekat ? "1.5px solid #E0932E" : `1px solid ${COLORS.border}`,
+                            borderRadius: 10, padding: "10px 12px", boxSizing: "border-box",
+                          },
+                        },
+                          h("div", { style: { width: 34, height: 34, borderRadius: 999, background: lewat ? COLORS.danger : g.totalSisa > 0 ? "#E0F2FE" : "#E7F3E8", color: lewat ? "#fff" : g.totalSisa > 0 ? "#0369A1" : COLORS.teal, display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 13.5, flexShrink: 0 } }, (g.nama.trim().charAt(0) || "?").toUpperCase()),
+                          h("div", { style: { flex: 1, minWidth: 0 } },
+                            h("div", { style: { fontSize: 13.5, fontWeight: 700, color: COLORS.ink, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
+                              h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: "100%" } }, g.nama),
+                              lewat ? h("span", { style: { fontSize: 9.5, fontWeight: 800, color: "#fff", background: COLORS.danger, borderRadius: 4, padding: "1px 5px", flexShrink: 0 } }, "LEWAT TEMPO") : null,
+                              dekat ? h("span", { style: { fontSize: 9.5, fontWeight: 800, color: "#fff", background: COLORS.gold, borderRadius: 4, padding: "1px 5px", flexShrink: 0 } }, "SEGERA") : null,
+                            ),
+                            h("div", { style: { fontSize: 11.5, color: COLORS.sub, marginTop: 1 } },
+                              g.unpaidCount > 0 ? `${g.unpaidCount} nota belum lunas` : "Sudah lunas"),
+                          ),
+                          h("div", { style: { textAlign: "right", flexShrink: 0 } },
+                            g.totalSisa > 0
+                              ? h("div", { style: { fontSize: 14, fontWeight: 800, color: COLORS.danger } }, rupiah(g.totalSisa))
+                              : h("div", { style: { fontSize: 12.5, fontWeight: 700, color: COLORS.teal } }, "Lunas"),
+                            h("div", { style: { fontSize: 10.5, color: "#0284C7", fontWeight: 600 } }, g.totalSisa > 0 ? "Bayar ›" : "Lihat ›"),
+                          ),
+                        );
+                      }),
+                    ),
+              )
+            : h(React.Fragment, null,
+                // Selected customer payment view
+                h("div", { style: { background: selectedGroup.totalSisa > 0 ? "#FBEAE8" : "#E7F3E8", borderRadius: 10, padding: "12px 14px", marginBottom: 14, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" } },
+                  h("div", null,
+                    h("div", { style: { fontSize: 11.5, color: COLORS.sub, fontWeight: 600 } }, selectedGroup.totalSisa > 0 ? "Sisa Utang Saat Ini" : "Status Utang"),
+                    h("div", { "data-testid": "quick-piutang-detail-sisa", style: { fontSize: 22, fontWeight: 800, color: selectedGroup.totalSisa > 0 ? COLORS.danger : COLORS.teal } },
+                      selectedGroup.totalSisa > 0 ? rupiah(selectedGroup.totalSisa) : "Lunas ✓"),
+                  ),
+                  selectedGroup.totalSisa > 0 && selectedGroup.noHp ? h("button", {
+                    type: "button",
+                    onClick: () => {
+                      const rinci = selectedGroup.unpaidEntries.slice(0, 6).map((p) => `- ${localDateStr(new Date(p.time))}: ${rupiah(entrySisaPiutang(p))}`).join("\n");
+                      window.open(waUrl(selectedGroup.noHp, `Assalamualaikum ${selectedGroup.nama}, mohon maaf mengganggu. Kami mengingatkan sisa pembayaran Anda sebesar ${rupiah(selectedGroup.totalSisa)}.\nRincian:\n${rinci}\nTerima kasih.`), "_blank");
+                    },
+                    style: { background: "#25D366", color: "#fff", border: "none", borderRadius: 8, padding: "7px 11px", fontWeight: 700, fontSize: 12, cursor: "pointer", whiteSpace: "nowrap" },
+                  }, "Tagih WA") : null,
+                ),
+
+                selectedGroup.totalSisa > 0 ? h(React.Fragment, null,
+                  h("div", { style: { fontSize: 11.5, fontWeight: 700, color: COLORS.sub, marginBottom: 6 } }, "Uang masuk ke:"),
+                  h("div", { style: { display: "flex", gap: 8, marginBottom: 14 } },
+                    h("button", { type: "button", "data-testid": "quick-piutang-method-tunai", onClick: () => setMethod("tunai"), style: methodBtnStyle(method === "tunai") },
+                      h(Icon, { name: "wallet", size: 15, color: method === "tunai" ? COLORS.tealDark : COLORS.sub }), "Tunai (Laci)"),
+                    h("button", { type: "button", "data-testid": "quick-piutang-method-transfer", onClick: () => setMethod("transfer"), style: methodBtnStyle(method === "transfer") },
+                      h(Icon, { name: "creditcard", size: 15, color: method === "transfer" ? COLORS.tealDark : COLORS.sub }), "Saldo Digital"),
+                  ),
+
+                  h("button", {
+                    type: "button",
+                    "data-testid": "quick-piutang-lunaskan",
+                    disabled: paying,
+                    onClick: () => handlePay(selectedGroup, selectedGroup.totalSisa),
+                    style: { width: "100%", padding: "12px 14px", borderRadius: 10, border: "none", background: COLORS.gold, color: "#fff", fontSize: 14, fontWeight: 800, cursor: "pointer", marginBottom: 14, opacity: paying ? 0.6 : 1 },
+                  }, paying ? "Memproses..." : `Lunaskan Semua (${rupiah(selectedGroup.totalSisa)})`),
+
+                  h("div", { style: { fontSize: 11.5, fontWeight: 700, color: COLORS.sub, marginBottom: 6 } }, "Atau bayar sebagian / cicil (Rp):"),
+                  h("div", { style: { display: "flex", gap: 8, marginBottom: 6 } },
+                    h("input", {
+                      type: "text",
+                      inputMode: "numeric",
+                      "data-testid": "quick-piutang-amount",
+                      value: formatRibuan(amount),
+                      onChange: (e) => setAmount(parseRibuan(e.target.value)),
+                      onKeyDown: (e) => { if (e.key === "Enter" && previewAmt > 0 && !paying) handlePay(selectedGroup, previewAmt); },
+                      placeholder: "Contoh: 20.000",
+                      style: { flex: 1, minWidth: 0, height: 42, padding: "0 12px", borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 15, fontWeight: 700, textAlign: "right", boxSizing: "border-box" },
+                    }),
+                    h("button", {
+                      type: "button",
+                      "data-testid": "quick-piutang-bayar-btn",
+                      disabled: paying || previewAmt <= 0,
+                      onClick: () => handlePay(selectedGroup, previewAmt),
+                      style: { padding: "0 18px", height: 42, borderRadius: 8, border: "none", background: COLORS.teal, color: "#fff", fontWeight: 700, fontSize: 13.5, cursor: "pointer", opacity: (paying || previewAmt <= 0) ? 0.5 : 1, whiteSpace: "nowrap" },
+                    }, paying ? "..." : "Terima"),
+                  ),
+                  previewPlan ? h("div", { style: { fontSize: 11.5, color: previewPlan.remainingAfter <= 0 ? COLORS.teal : COLORS.sub, fontWeight: 600, marginBottom: 14 } },
+                    previewPlan.remainingAfter <= 0
+                      ? `Mencatat ${rupiah(previewPlan.totalDipakai)} — utang langsung lunas.`
+                      : `Mencatat ${rupiah(previewPlan.totalDipakai)} — sisa utang jadi ${rupiah(previewPlan.remainingAfter)}.`)
+                    : h("div", { style: { fontSize: 11, color: COLORS.sub, marginBottom: 14 } }, "Otomatis memotong nota yang paling lama dulu."),
+
+                  // Unpaid notes list (FIFO preview)
+                  h("div", { style: { borderTop: `1px solid ${COLORS.border}`, paddingTop: 10 } },
+                    h("div", { style: { fontSize: 11.5, fontWeight: 700, color: COLORS.sub, marginBottom: 6 } }, `Nota Belum Lunas (${selectedGroup.unpaidCount})`),
+                    selectedGroup.unpaidEntries.slice(0, 5).map((p) => h("div", {
+                      key: p.id,
+                      style: { display: "flex", justifyContent: "space-between", fontSize: 12.5, padding: "5px 0", borderBottom: `1px solid ${COLORS.bg}` },
+                    },
+                      h("span", { style: { color: COLORS.sub } }, `${fmtTgl(p.time)}${p.catatanManual ? " · Manual" : ""}`),
+                      h("span", { style: { fontWeight: 700, color: COLORS.ink } }, rupiah(entrySisaPiutang(p))),
+                    )),
+                    selectedGroup.unpaidCount > 5 ? h("div", { style: { fontSize: 11, color: COLORS.sub, marginTop: 4 } }, `+${selectedGroup.unpaidCount - 5} nota lainnya`) : null,
+                  ),
+                ) : h("button", {
+                  type: "button",
+                  onClick: () => { setSelectedKey(null); setAmount(""); },
+                  style: { width: "100%", padding: "11px 0", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontWeight: 700, fontSize: 13.5, cursor: "pointer" },
+                }, "Kembali ke Daftar Pelanggan"),
+              ),
+      ),
+    ),
+  );
+}
+
 // Kategori pengeluaran dipisah biar rekapnya jelas dipakai untuk apa: Belanja Produk (Stok) —
 // untuk restock barang dagangan, dilengkapi nama Supplier/tempat beli; Operasional — biaya jalan
 // usaha sehari-hari (listrik, dll); Pengambilan Pribadi — uang yang diambil pemilik toko untuk
@@ -6275,6 +6626,20 @@ function tbMatchWalletForSlot(slot, wallets) {
   return pool.find((w) => String(w.name || "").toLowerCase().includes(lbl) && lbl.length >= 3) || null;
 }
 
+function tbPickDefaultCoverWallet(wallets, savedWalletId) {
+  const pool = (wallets || []).filter((w) => w && !w.linkedToStore && w.id !== DK_DEFAULT_WALLET_ID);
+  if (pool.length === 0) return null;
+  if (savedWalletId) {
+    const exact = pool.find((w) => w.id === savedWalletId);
+    if (exact) return exact;
+  }
+  const op = pool.find((w) => /operasional/.test(String(w.name || "").toLowerCase()));
+  if (op) return op;
+  const cad = pool.find((w) => /cadangan|darurat|simpanan/.test(String(w.name || "").toLowerCase()));
+  if (cad) return cad;
+  return pool[0];
+}
+
 function computeTutupBukuSummary({ txList, kasEntries, dkTxList, dateStr }) {
   const targetDate = dateStr || todayStr();
   const txDay = (Array.isArray(txList) ? txList : []).filter((t) => {
@@ -6362,17 +6727,19 @@ function computeTutupBukuAllocations(basisProfit, slots, overrides) {
   const ov = overrides && typeof overrides === "object" ? overrides : {};
 
   let fixedSum = 0;
-  list.forEach((s) => {
-    if (!s || !s.enabled || s.mode !== "fixed") return;
-    fixedSum += Math.max(0, Math.round(Number(s.value) || 0));
-  });
+  if (basis > 0) {
+    list.forEach((s) => {
+      if (!s || !s.enabled || s.mode !== "fixed") return;
+      fixedSum += Math.max(0, Math.round(Number(s.value) || 0));
+    });
+  }
   const remainingAfterFixed = Math.max(0, basis - fixedSum);
   const enabledPctSlots = list.filter((s) => s && s.enabled && s.mode !== "fixed");
   const totalPct = enabledPctSlots.reduce((acc, s) => acc + Math.max(0, Number(s.value) || 0), 0);
 
   const pctAutoAmounts = {};
-  if (enabledPctSlots.length > 0) {
-    if (Math.abs(totalPct - 100) <= 0.05 && remainingAfterFixed > 0) {
+  if (enabledPctSlots.length > 0 && remainingAfterFixed > 0) {
+    if (Math.abs(totalPct - 100) <= 0.05) {
       let sumFloor = 0;
       const parts = enabledPctSlots.map((s) => {
         const exact = (remainingAfterFixed * Math.max(0, Number(s.value) || 0)) / 100;
@@ -6395,7 +6762,7 @@ function computeTutupBukuAllocations(basisProfit, slots, overrides) {
   return list.map((s) => {
     const enabled = s ? s.enabled !== false : false;
     const fixedAmt = Math.max(0, Math.round(Number(s && s.value) || 0));
-    const autoAmount = !enabled ? 0 : (s.mode === "fixed" ? fixedAmt : (pctAutoAmounts[s.id] || 0));
+    const autoAmount = (!enabled || basis <= 0) ? 0 : (s.mode === "fixed" ? fixedAmt : (pctAutoAmounts[s.id] || 0));
     const hasOv = Object.prototype.hasOwnProperty.call(ov, s.id) && ov[s.id] !== "" && ov[s.id] !== null && ov[s.id] !== undefined;
     const amount = !enabled ? 0 : (hasOv ? Math.max(0, Math.round(Number(ov[s.id]) || 0)) : autoAmount);
     return {
@@ -6555,6 +6922,14 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
   const [submitting, setSubmitting] = useState(false);
   const [creatingWallets, setCreatingWallets] = useState(false);
   const [showBebanDetail, setShowBebanDetail] = useState(false);
+  const [coverWalletId, setCoverWalletId] = useState(() => {
+    try { return localStorage.getItem(STORAGE_PREFIX + "tb-cover-wallet-id") || ""; } catch (e) { return ""; }
+  });
+  const [coverSourcePocket, setCoverSourcePocket] = useState("cash");
+  const [coverDestPocket, setCoverDestPocket] = useState("cash");
+  const [coverAmountInput, setCoverAmountInput] = useState("");
+  const [coverAmountEdited, setCoverAmountEdited] = useState(false);
+  const [coveringMinus, setCoveringMinus] = useState(false);
 
   const ym = dateStr.slice(0, 7);
   const { wallets, curTx, loadingWallets } = useDompetKeuangan(ym, false);
@@ -6580,6 +6955,7 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
     setManualTitipanCash("");
     setManualTitipanDigital("");
     setShowManualTitipan(false);
+    setCoverAmountEdited(false);
   }, [dateStr]);
 
   // Watch transaksi:<dateStr> & kas:<dateStr> live
@@ -6672,6 +7048,82 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
   const activePctSum = (config.slots || []).filter((s) => s.enabled && s.mode !== "fixed").reduce((acc, s) => acc + (Number(s.value) || 0), 0);
   const todayLog = logs && logs[dateStr] ? logs[dateStr] : null;
   const sortedLogs = useMemo(() => Object.values(logs || {}).filter(Boolean).sort((a, b) => String(b.date || "").localeCompare(String(a.date || ""))), [logs]);
+  const nonStoreWalletPool = useMemo(
+    () => (wallets || []).filter((w) => w && !w.linkedToStore && w.id !== DK_DEFAULT_WALLET_ID),
+    [wallets]
+  );
+  const selectedCoverWallet = useMemo(
+    () => tbPickDefaultCoverWallet(wallets, coverWalletId),
+    [wallets, coverWalletId]
+  );
+  const minusDeficit = summary.labaBersihSiapBagi < 0 ? Math.abs(Math.round(summary.labaBersihSiapBagi)) : 0;
+
+  useEffect(() => {
+    if (minusDeficit > 0 && !coverAmountEdited) {
+      setCoverAmountInput(String(minusDeficit));
+    }
+  }, [minusDeficit, coverAmountEdited]);
+
+  const selectedCoverWalletId = selectedCoverWallet ? selectedCoverWallet.id : "";
+  useEffect(() => {
+    if (!selectedCoverWallet) return;
+    const cashBal = Math.round(Number(selectedCoverWallet.cash) || 0);
+    const digBal = Math.round(Number(selectedCoverWallet.digital) || 0);
+    if (cashBal <= 0 && digBal > 0) setCoverSourcePocket("digital");
+    else if (digBal <= 0 && cashBal > 0) setCoverSourcePocket("cash");
+  }, [selectedCoverWalletId]);
+
+  const handleSelectCoverWallet = (nextId) => {
+    setCoverWalletId(nextId);
+    try { localStorage.setItem(STORAGE_PREFIX + "tb-cover-wallet-id", nextId); } catch (e) {}
+    const found = nonStoreWalletPool.find((w) => w.id === nextId);
+    if (found) {
+      const cashBal = Math.round(Number(found.cash) || 0);
+      const digBal = Math.round(Number(found.digital) || 0);
+      if (cashBal <= 0 && digBal > 0) setCoverSourcePocket("digital");
+      else if (digBal <= 0 && cashBal > 0) setCoverSourcePocket("cash");
+    }
+  };
+
+  const executeCoverMinus = async () => {
+    if (coveringMinus || !selectedCoverWallet) return;
+    const amt = Math.max(0, Math.round(Number(parseRibuan(coverAmountInput)) || 0));
+    if (amt <= 0) {
+      if (onNotify) onNotify("Isi nominal yang ingin dipindahkan lebih dari Rp 0.");
+      return;
+    }
+    const srcLabel = coverSourcePocket === "digital" ? "Saldo Digital" : "Tunai";
+    const dstLabel = coverDestPocket === "digital" ? "Saldo Digital" : "Tunai (Laci)";
+    const srcBal = Math.round(Number(selectedCoverWallet[coverSourcePocket]) || 0);
+    if (askConfirm) {
+      const warnBal = amt > srcBal ? `\n\nPerhatian: saldo ${srcLabel} di ${selectedCoverWallet.name} saat ini ${rupiah(srcBal)}, sehingga akan menjadi minus.` : "";
+      const ok = await askConfirm(`Tutup minus dengan memindahkan ${rupiah(amt)} dari ${selectedCoverWallet.name} (${srcLabel}) ke Kas AW Store (${dstLabel})?${warnBal}`);
+      if (!ok) return;
+    }
+    setCoveringMinus(true);
+    try {
+      await dkSaveTx({
+        kind: "transfer",
+        walletId: selectedCoverWallet.id,
+        pocket: coverSourcePocket === "digital" ? "digital" : "cash",
+        amount: amt,
+        cashAmount: coverSourcePocket === "cash" ? amt : 0,
+        digitalAmount: coverSourcePocket === "digital" ? amt : 0,
+        toWalletId: DK_DEFAULT_WALLET_ID,
+        toPocket: coverDestPocket === "digital" ? "digital" : "cash",
+        adminFee: 0,
+        category: "Tutup Minus Tutup Buku",
+        note: `Tutup minus ${dateStr} dari ${selectedCoverWallet.name}`,
+        date: dateStr,
+        syncToKas: false,
+      }, null, wallets);
+      if (onNotify) onNotify(`Minus ${rupiah(amt)} ditutup dari ${selectedCoverWallet.name} ke Kas AW Store.`);
+    } catch (e) {
+      if (onNotify) onNotify("Gagal memindahkan dana penutup minus.");
+    } finally {
+      setCoveringMinus(false);
+    }
+  };
 
   const ensureStandardWallets = async () => {
     if (creatingWallets) return;
@@ -7186,6 +7638,76 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
 
           activePctSum > 100.05 ? h("div", { style: { background: "#FEF2F2", border: "1px solid #FECACA", color: "#991B1B", borderRadius: 8, padding: "8px 10px", fontSize: 12, fontWeight: 600, marginBottom: 10 } },
             `Perhatian: total persentase aktif saat ini ${activePctSum}% (melebihi 100%). Cek di "Atur Pos & %".`) : null,
+
+          // Pengaman otomatis saat laba bersih hari ini minus (< Rp0)
+          minusDeficit > 0 ? h("div", {
+            "data-testid": "tb-minus-cover-card",
+            style: { background: "#FEF2F2", border: "1.5px solid #FCA5A5", borderRadius: 10, padding: 12, marginBottom: 12 },
+          },
+            h("div", { style: { fontSize: 13, fontWeight: 800, color: "#991B1B", marginBottom: 3 } },
+              `Hari ini minus ${rupiah(minusDeficit)}`),
+            h("div", { style: { fontSize: 11.5, color: "#7F1D1D", lineHeight: 1.4, marginBottom: 10 } },
+              "Semua pos bagi hasil (termasuk nominal tetap) otomatis diset Rp0 agar tidak memakan modal. Pilih dompet jika ingin menambal minus ke Kas AW Store sekarang:"),
+            nonStoreWalletPool.length === 0
+              ? h("button", {
+                  type: "button", onClick: ensureStandardWallets, disabled: creatingWallets,
+                  style: { padding: "7px 12px", borderRadius: 8, border: "none", background: "#DC2626", color: "#fff", fontSize: 12, fontWeight: 700, cursor: "pointer" },
+                }, creatingWallets ? "Membuat dompet..." : "+ Buat 3 Dompet Standar dulu")
+              : h("div", { style: { display: "flex", flexDirection: "column", gap: 8 } },
+                  h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+                    h("div", { style: { flex: "1 1 180px", minWidth: 0 } },
+                      h("label", { htmlFor: "tb-cover-wallet", style: { display: "block", fontSize: 11, fontWeight: 700, color: "#7F1D1D", marginBottom: 3 } }, "Ambil dari dompet"),
+                      h("select", {
+                        id: "tb-cover-wallet",
+                        value: selectedCoverWallet ? selectedCoverWallet.id : "",
+                        onChange: (e) => handleSelectCoverWallet(e.target.value),
+                        style: { width: "100%", height: 36, padding: "0 8px", borderRadius: 8, border: "1px solid #FCA5A5", background: "#fff", fontSize: 13, fontWeight: 600, color: COLORS.ink, boxSizing: "border-box" },
+                      },
+                        nonStoreWalletPool.map((w) => h("option", { key: w.id, value: w.id }, `${w.name} (${rupiah(w.total || 0)})`)),
+                      ),
+                    ),
+                    h("div", { style: { flex: "1 1 130px", minWidth: 0 } },
+                      h("label", { htmlFor: "tb-cover-amount", style: { display: "block", fontSize: 11, fontWeight: 700, color: "#7F1D1D", marginBottom: 3 } }, "Nominal (Rp)"),
+                      h("input", {
+                        id: "tb-cover-amount", type: "text", inputMode: "numeric",
+                        value: formatRibuan(coverAmountInput),
+                        onChange: (e) => { setCoverAmountEdited(true); setCoverAmountInput(parseRibuan(e.target.value)); },
+                        style: { width: "100%", height: 36, padding: "0 9px", borderRadius: 8, border: "1px solid #FCA5A5", background: "#fff", fontSize: 13.5, fontWeight: 800, color: COLORS.ink, textAlign: "right", boxSizing: "border-box" },
+                      }),
+                    ),
+                  ),
+                  h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+                    h("div", { style: { flex: "1 1 155px", minWidth: 0 } },
+                      h("label", { htmlFor: "tb-cover-src", style: { display: "block", fontSize: 11, fontWeight: 600, color: "#7F1D1D", marginBottom: 3 } }, "Dari kantong"),
+                      h("select", {
+                        id: "tb-cover-src", value: coverSourcePocket,
+                        onChange: (e) => setCoverSourcePocket(e.target.value),
+                        style: { width: "100%", height: 34, padding: "0 8px", borderRadius: 8, border: "1px solid #FCA5A5", background: "#fff", fontSize: 12.5, color: COLORS.ink, boxSizing: "border-box" },
+                      },
+                        h("option", { value: "cash" }, `Tunai (${rupiah(selectedCoverWallet ? selectedCoverWallet.cash : 0)})`),
+                        h("option", { value: "digital" }, `Digital (${rupiah(selectedCoverWallet ? selectedCoverWallet.digital : 0)})`),
+                      ),
+                    ),
+                    h("div", { style: { flex: "1 1 155px", minWidth: 0 } },
+                      h("label", { htmlFor: "tb-cover-dst", style: { display: "block", fontSize: 11, fontWeight: 600, color: "#7F1D1D", marginBottom: 3 } }, "Masuk ke Kas AW Store"),
+                      h("select", {
+                        id: "tb-cover-dst", value: coverDestPocket,
+                        onChange: (e) => setCoverDestPocket(e.target.value),
+                        style: { width: "100%", height: 34, padding: "0 8px", borderRadius: 8, border: "1px solid #FCA5A5", background: "#fff", fontSize: 12.5, color: COLORS.ink, boxSizing: "border-box" },
+                      },
+                        h("option", { value: "cash" }, "Tunai (Laci)"),
+                        h("option", { value: "digital" }, "Saldo Digital"),
+                      ),
+                    ),
+                  ),
+                  h("button", {
+                    type: "button",
+                    onClick: executeCoverMinus,
+                    disabled: coveringMinus || !(Number(parseRibuan(coverAmountInput)) > 0),
+                    style: { width: "100%", padding: "10px 12px", borderRadius: 8, border: "none", background: "#B91C1C", color: "#fff", fontSize: 13, fontWeight: 700, cursor: "pointer", opacity: (coveringMinus || !(Number(parseRibuan(coverAmountInput)) > 0)) ? 0.5 : 1 },
+                  }, coveringMinus ? "Memindahkan..." : `Tutup Minus dari ${selectedCoverWallet ? selectedCoverWallet.name : "Dompet"}`),
+                ),
+          ) : null,
 
           // Split rows
           h("div", { style: { display: "flex", flexDirection: "column", gap: 10, marginBottom: 12 } },
@@ -10727,6 +11249,7 @@ const SID_BTN_DEFAULT = [
   { id: "tambahBarang", label: "+ BARANG", visible: true },
   { id: "manual", label: "MANUAL (F3)", visible: true },
   { id: "masukKeluar", label: "MASUK / KELUAR (F4)", visible: true },
+  { id: "piutang", label: "PIUTANG", visible: true },
   { id: "belanjaStok", label: "BELI / SUPPLIER (F7)", visible: true },
   { id: "riwayat", label: "RIWAYAT", visible: true },
   { id: "cetakUlang", label: "CETAK ULANG", visible: true },
@@ -10813,6 +11336,7 @@ function SidTablePrefModal({ value, onClose, onSave }) {
     if (id === "simpan") return { background: "linear-gradient(#34C759,#1E9E3E)", color: "#fff", border: "1px solid #0E5A27" };
     if (id === "manual") return { background: "linear-gradient(#FFE59A,#E3A91C)", color: "#2D1E00", border: "1px solid #8A6008" };
     if (id === "masukKeluar") return { background: "linear-gradient(#34C759,#1E9E3E)", color: "#fff", border: "1px solid #0E5A27" };
+    if (id === "piutang") return { background: "linear-gradient(#38BDF8,#0284C7)", color: "#fff", border: "1px solid #0369A1" };
     if (id === "belanjaStok") return { background: "linear-gradient(#FFB86C,#E67E22)", color: "#fff", border: "1px solid #9C4E0B" };
     return { background: "linear-gradient(#7CC0F0,#4B9AE0)", color: "#0C2340", border: "1px solid #2A639E" };
   };
@@ -11604,6 +12128,7 @@ function KasirAWStore() {
   const [loadingPiutang, setLoadingPiutang] = useState(true);
   // Step 1c — form "Catat Utang" mandiri (toggle Berikan/Terima), lihat CatatUtangModal & submitCatatUtang.
   const [showCatatUtang, setShowCatatUtang] = useState(false);
+  const [showQuickPiutang, setShowQuickPiutang] = useState(false);
 
   // --- FITUR: Utang Usaha (Kewajiban bisnis — pinjaman, cicilan, utang lainnya) ---
   const [utangUsahaList, setUtangUsahaList] = useState([]);
@@ -11743,9 +12268,13 @@ function KasirAWStore() {
 
   // --- Fitur baru: Database Pelanggan / Member ---
   const [customers, setCustomers] = useState([]);
+  const unpaidPiutangCount = useMemo(
+    () => groupPiutangList(piutangList, customers, todayStr()).unpaidGroups.length,
+    [piutangList, customers]
+  );
 
   const editingRef = useRef(false);
-  editingRef.current = !!editingProduct || showCheckout || !!confirmState || !!sumberState || showTodayHistory || showBulk || showOpname || showServisForm || !!servisPaymentTarget || !!servisCancelTarget || showBelanjaStokFull || !!servisNotaTarget || showCatatUtang || kasHantuScan.open || showUtangUsahaForm || !!bayarCicilanTarget;
+  editingRef.current = !!editingProduct || showCheckout || !!confirmState || !!sumberState || showTodayHistory || showBulk || showOpname || showServisForm || !!servisPaymentTarget || !!servisCancelTarget || showBelanjaStokFull || !!servisNotaTarget || showCatatUtang || showQuickPiutang || kasHantuScan.open || showUtangUsahaForm || !!bayarCicilanTarget;
   const queryRef = useRef(null);
   const productGridRef = useRef(null);
   const scannerTargetRef = useRef(null);
@@ -11942,52 +12471,48 @@ function KasirAWStore() {
   // menimpa (kalau dipanggil berkali-kali terpisah, pembaruan piutang dari panggilan pertama
   // bisa "ketimpa" balik oleh panggilan kedua yang masih baca data lama).
   // =============================================================================
-  const payPiutangGrouped = async (entries, amountInput) => {
-    let remaining = Number(amountInput) || 0;
-    if (remaining <= 0) return;
-    const belumLunas = entries.filter((p) => !p.paid).sort((a, b) => new Date(a.time) - new Date(b.time)); // FIFO: paling lama duluan
-    if (belumLunas.length === 0) return;
-    const totalSisaSemua = belumLunas.reduce((s, p) => s + Math.max(0, p.total - (p.pembayaran || []).reduce((s2, x) => s2 + x.jumlah, 0)), 0);
-    const totalDipakai = Math.min(remaining, totalSisaSemua);
-    if (totalDipakai <= 0) return;
+  const payPiutangGrouped = async (entries, amountInput, metodeBayar = "tunai") => {
+    const plan = computePiutangFifoPlan(entries, amountInput);
+    if (plan.totalDipakai <= 0 || plan.allocations.length === 0) return { ok: false };
+    const effMetode = normalizePiutangPaymentMethod(metodeBayar);
+    const metodeLabel = effMetode === "transfer" ? "Saldo Digital" : "Tunai (Laci)";
     const namaPelanggan = entries[0] ? entries[0].name : "";
-    const ok = await askConfirm(totalDipakai >= totalSisaSemua
-      ? `Tandai semua utang ${namaPelanggan} sebesar ${rupiah(totalDipakai)} sudah lunas? Ini akan dicatat sebagai transaksi hari ini.`
-      : `Catat pembayaran ${rupiah(totalDipakai)} dari ${namaPelanggan}? Sisa utang jadi ${rupiah(totalSisaSemua - totalDipakai)}.`);
-    if (!ok) return;
+    const ok = await askConfirm(plan.remainingAfter <= 0
+      ? `Tandai semua utang ${namaPelanggan} sebesar ${rupiah(plan.totalDipakai)} sudah lunas?\nUang masuk ke: ${metodeLabel}.`
+      : `Catat pembayaran ${rupiah(plan.totalDipakai)} dari ${namaPelanggan}?\nUang masuk ke: ${metodeLabel}.\nSisa utang jadi ${rupiah(plan.remainingAfter)}.`);
+    if (!ok) return { ok: false };
 
-    let sisaBayar = totalDipakai;
     const dateStr = todayStr();
     const waktuBayar = new Date().toISOString();
     const transaksiBaru = [];
     const updatesByEntryId = {};
-    for (const entry of belumLunas) {
-      if (sisaBayar <= 0) break;
-      const sudahDibayarSebelum = (entry.pembayaran || []).reduce((s, p) => s + p.jumlah, 0);
-      const sisaSebelum = entry.total - sudahDibayarSebelum;
-      if (sisaSebelum <= 0) continue;
-      const bayar = Math.min(sisaBayar, sisaSebelum);
-      sisaBayar -= bayar;
-      const isLunasPenuh = bayar >= sisaSebelum;
+    const entryMap = new Map((entries || []).map((e) => [e.id, e]));
+    for (const alloc of plan.allocations) {
+      const entry = entryMap.get(alloc.entryId);
+      if (!entry) continue;
       const totalHppEntry = (entry.items || []).reduce((s, i) => s + (i.hpp || 0) * i.qty, 0);
-      const ratio = entry.total > 0 ? bayar / entry.total : 0;
-      const isPureFullPayment = isLunasPenuh && sudahDibayarSebelum === 0;
-      const items = isPureFullPayment ? entry.items : [{ id: null, name: `Cicilan Piutang — ${entry.name}`, price: bayar, qty: 1, hpp: totalHppEntry * ratio }];
-      transaksiBaru.push({ id: uid(), time: waktuBayar, items, total: bayar, cash: bayar, change: 0, metodeBayar: "tunai", piutangId: entry.id });
-      updatesByEntryId[entry.id] = { pembayaranBaru: [...(entry.pembayaran || []), { id: uid(), tanggal: waktuBayar, jumlah: bayar }], isLunasPenuh };
+      const ratio = entry.total > 0 ? alloc.bayar / entry.total : 0;
+      const items = alloc.isPureFullPayment ? entry.items : [{ id: null, name: `Cicilan Piutang — ${entry.name}`, price: alloc.bayar, qty: 1, hpp: totalHppEntry * ratio }];
+      transaksiBaru.push({ id: uid(), time: waktuBayar, items, total: alloc.bayar, cash: alloc.bayar, change: 0, metodeBayar: effMetode, piutangId: entry.id });
+      updatesByEntryId[entry.id] = { pembayaranBaru: [...(entry.pembayaran || []), { id: uid(), tanggal: waktuBayar, jumlah: alloc.bayar }], isLunasPenuh: alloc.isLunasPenuh };
     }
     try {
       const key = `transaksi:${dateStr}`;
       let existing = [];
       try { const res = await window.storage.get(key); existing = res ? JSON.parse(res.value) : []; } catch (e) { existing = []; }
       await window.storage.set(key, JSON.stringify([...existing, ...transaksiBaru]));
-      await updateDompet({ laci: transaksiBaru.reduce((s, t) => s + t.total, 0) });
+      const totalBayar = transaksiBaru.reduce((s, t) => s + t.total, 0);
+      await updateDompet(dompetDariPenjualan(effMetode, totalBayar));
       const newPiutangList = piutangList.map((p) => {
         const upd = updatesByEntryId[p.id];
         return upd ? { ...p, pembayaran: upd.pembayaranBaru, paid: upd.isLunasPenuh, paidAt: upd.isLunasPenuh ? waktuBayar : null } : p;
       });
       await savePiutang(newPiutangList);
-    } catch (e) { setStorageError(true); }
+      return { ok: true, paidAmount: totalBayar, remaining: plan.remainingAfter, metode: effMetode };
+    } catch (e) {
+      setStorageError(true);
+      return { ok: false };
+    }
   };
 
   const deletePiutang = async (id) => {
@@ -13326,15 +13851,15 @@ function KasirAWStore() {
     setTimeout(() => setBackupMsg(""), 9000);
   };
 
-  useEffect(() => { if (tab === "kasir" && queryRef.current && !showCheckout && !showScanner && !showManualItem && !showBelanjaStokFull) queryRef.current.focus(); }, [tab, showCheckout, showScanner, showManualItem, showBelanjaStokFull]);
+  useEffect(() => { if (tab === "kasir" && queryRef.current && !showCheckout && !showScanner && !showManualItem && !showBelanjaStokFull && !showQuickPiutang) queryRef.current.focus(); }, [tab, showCheckout, showScanner, showManualItem, showBelanjaStokFull, showQuickPiutang]);
 
   useEffect(() => {
     const handler = (e) => {
       if (e.key === "F10") { e.preventDefault(); setShowQuickCatatan((v) => !v); return; }
       if (e.altKey && (e.key === "c" || e.key === "C")) { e.preventDefault(); setShowQuickCatatan((v) => !v); return; }
-      if (e.key === "F3" && !showCheckout) { e.preventDefault(); setShowManualItem((v) => !v); return; }
-      if (e.key === "F4" && !showCheckout) { e.preventDefault(); setShowQuickDompetTx((v) => !v); return; }
-      if (e.key === "F7" && !showCheckout && !showBelanjaStokFull) { e.preventDefault(); setShowBelanjaStokFull(true); return; }
+      if (e.key === "F3" && !showCheckout && !showQuickPiutang) { e.preventDefault(); setShowManualItem((v) => !v); return; }
+      if (e.key === "F4" && !showCheckout && !showQuickPiutang) { e.preventDefault(); setShowQuickDompetTx((v) => !v); return; }
+      if (e.key === "F7" && !showCheckout && !showBelanjaStokFull && !showQuickPiutang) { e.preventDefault(); setShowBelanjaStokFull(true); return; }
       if (e.key === "F8") { e.preventDefault(); if (cart.length > 0 && !showCheckout) setShowCheckout(true); }
       else if (e.key === "F9" && kasirTampilan === "sid" && tab === "kasir" && kasirView === "jual") { e.preventDefault(); if (cart.length > 0 && !showCheckout) setShowParkName(true); }
       else if (e.key === "F6" && kasirTampilan === "sid" && tab === "kasir" && kasirView === "jual") { e.preventDefault(); if (parkedList.length > 0 && !showCheckout) setShowParked(true); }
@@ -15064,6 +15589,14 @@ function KasirAWStore() {
                 title: isOwnerUnlocked ? "Catat Pemasukan / Pengeluaran / Pindah Dompet langsung tanpa pindah tab (F4)" : "Catat Pemasukan / Pengeluaran Kas AW Store (F4)",
                 style: { ...cb, background: "linear-gradient(#34C759,#1E9E3E)", border: "1px solid #0E5A27", color: "#fff" },
               }, "MASUK / KELUAR (F4)"),
+              piutang: h("button", {
+                key: "piutang",
+                type: "button",
+                "data-testid": "sid-shortcut-piutang",
+                onClick: () => setShowQuickPiutang(true),
+                title: "Lihat daftar & lunasi piutang pelanggan tanpa pindah tab",
+                style: { ...cb, background: "linear-gradient(#38BDF8,#0284C7)", border: "1px solid #0369A1", color: "#fff" },
+              }, unpaidPiutangCount > 0 ? `PIUTANG (${unpaidPiutangCount})` : "PIUTANG"),
               belanjaStok: h("button", {
                 key: "belanjaStok",
                 type: "button",
@@ -15282,6 +15815,19 @@ function KasirAWStore() {
               title: isOwnerUnlocked ? "Catat Pemasukan / Pengeluaran / Pindah Dompet tanpa pindah menu (F4)" : "Catat Pemasukan / Pengeluaran Kas AW Store (F4)",
               style: { padding: "7px 14px", borderRadius: 999, border: "none", background: "#2DB84C", color: "#fff", fontWeight: 700, fontSize: 13, display: "flex", alignItems: "center", gap: 6, cursor: "pointer", boxShadow: "0 2px 6px rgba(45,184,76,0.28)", whiteSpace: "nowrap" },
             }, h(Icon, { name: "arrowleftright", size: 14, color: "#fff" }), " Masuk / Keluar"),
+            h("button", {
+              type: "button",
+              "data-testid": "kasir-shortcut-piutang",
+              onClick: () => setShowQuickPiutang(true),
+              title: "Lihat daftar & terima pembayaran / lunasi piutang pelanggan tanpa pindah tab",
+              style: { padding: "7px 14px", borderRadius: 999, border: "none", background: "#0284C7", color: "#fff", fontWeight: 700, fontSize: 13, display: "flex", alignItems: "center", gap: 6, cursor: "pointer", boxShadow: "0 2px 6px rgba(2,132,199,0.28)", whiteSpace: "nowrap" },
+            },
+              h(Icon, { name: "users", size: 14, color: "#fff" }),
+              " Piutang",
+              unpaidPiutangCount > 0 ? h("span", {
+                style: { background: "#fff", color: "#0284C7", fontSize: 11, fontWeight: 800, padding: "0 6px", borderRadius: 999, lineHeight: "17px", minWidth: 17, textAlign: "center" },
+              }, unpaidPiutangCount) : null,
+            ),
           ),
         ),
         kasirView === "servis" ? h(ServisTab, {
@@ -15517,6 +16063,15 @@ function KasirAWStore() {
           ? (data && data.kind === "masuk" ? "Pemasukan Kas Toko tersimpan!" : "Pengeluaran Kas Toko tersimpan!")
           : (data && data.kind === "masuk" ? "Pemasukan dompet tersimpan!" : data && data.kind === "transfer" ? "Pindah dompet tersimpan!" : "Pengeluaran dompet tersimpan!")
       ),
+    }) : null,
+
+    showQuickPiutang ? h(QuickPiutangModal, {
+      list: piutangList,
+      customers,
+      loading: loadingPiutang,
+      onPayGrouped: payPiutangGrouped,
+      onOpenCatatUtang: () => setShowCatatUtang(true),
+      onClose: () => setShowQuickPiutang(false),
     }) : null,
 
     showQuickCatatan ? h(QuickCatatanModal, {
