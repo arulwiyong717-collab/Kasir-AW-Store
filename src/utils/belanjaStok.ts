@@ -37,6 +37,15 @@ export interface BarisBelanjaCalc {
   hppBaru: number;
   subtotal: number;
   margin: number | null;
+  profitPerPcs: number | null;
+  profitTotal: number | null;
+}
+
+export interface RingkasanProfitCart {
+  totalProfit: number;
+  totalModalBerharga: number;
+  marginPersen: number | null;
+  jumlahItemBerharga: number;
 }
 
 export function roundQty(n: number): number {
@@ -56,10 +65,13 @@ export function hitungBarisBelanja(input: {
   const qtyPcs = roundQty(jumlah * isiNum);
   const hppBaru = isiNum > 0 ? Math.round(hargaSatuan / isiNum) : 0;
   const subtotal = Math.round(jumlah * hargaSatuan);
-  const margin =
-    hppBaru > 0 && hargaJual > 0
-      ? Math.round(((hargaJual - hppBaru) / hppBaru) * 100)
-      : null;
+  const hasProfit = hppBaru > 0 && hargaJual > 0;
+  const margin = hasProfit
+    ? Math.round(((hargaJual - hppBaru) / hppBaru) * 100)
+    : null;
+  const profitPerPcs = hasProfit ? Math.round(hargaJual - hppBaru) : null;
+  const profitTotal =
+    hasProfit && qtyPcs > 0 ? Math.round(hargaJual * qtyPcs - subtotal) : null;
 
   return {
     isiNum,
@@ -70,7 +82,36 @@ export function hitungBarisBelanja(input: {
     hppBaru,
     subtotal,
     margin,
+    profitPerPcs,
+    profitTotal,
   };
+}
+
+export function hitungRingkasanProfitCart(
+  items: BelanjaCartItem[],
+): RingkasanProfitCart {
+  let totalProfit = 0;
+  let totalModalBerharga = 0;
+  let jumlahItemBerharga = 0;
+
+  for (const it of items) {
+    const hargaJual = Number(it.hargaJualBaru) || 0;
+    const hppBaru = Number(it.hppBaru) || 0;
+    const qtyPcs = Number(it.qtyPcs) || 0;
+    const subtotal = Number(it.subtotal) || 0;
+    if (hargaJual > 0 && hppBaru > 0 && qtyPcs > 0) {
+      totalProfit += Math.round(hargaJual * qtyPcs - subtotal);
+      totalModalBerharga += subtotal;
+      jumlahItemBerharga += 1;
+    }
+  }
+
+  const marginPersen =
+    totalModalBerharga > 0
+      ? Math.round((totalProfit / totalModalBerharga) * 100)
+      : null;
+
+  return { totalProfit, totalModalBerharga, marginPersen, jumlahItemBerharga };
 }
 
 export function konversiHargaSatuan(input: {

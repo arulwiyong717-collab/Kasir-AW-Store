@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   hitungBarisBelanja,
+  hitungRingkasanProfitCart,
   konversiHargaSatuan,
   ubahJumlahStep,
   updateCartItemPatch,
@@ -9,7 +10,7 @@ import {
   type BelanjaCartItem,
 } from './belanjaStok';
 
-test('hitungBarisBelanja computes qtyPcs, hppBaru, subtotal, and margin', () => {
+test('hitungBarisBelanja computes qtyPcs, hppBaru, subtotal, margin, and rupiah profit', () => {
   const calc = hitungBarisBelanja({
     isi: 40,
     jumlahBeli: 2,
@@ -20,6 +21,20 @@ test('hitungBarisBelanja computes qtyPcs, hppBaru, subtotal, and margin', () => 
   assert.equal(calc.hppBaru, 3000);
   assert.equal(calc.subtotal, 240000);
   assert.equal(calc.margin, 17);
+  assert.equal(calc.profitPerPcs, 500);
+  assert.equal(calc.profitTotal, 40000);
+});
+
+test('hitungBarisBelanja uses exact cash revenue minus subtotal for profitTotal', () => {
+  const calc = hitungBarisBelanja({
+    isi: 17,
+    jumlahBeli: 1,
+    hargaBeliSatuan: 37000,
+    hargaJualBaru: 2500,
+  });
+  assert.equal(calc.hppBaru, 2176);
+  assert.equal(calc.profitPerPcs, 324);
+  assert.equal(calc.profitTotal, 5500);
 });
 
 test('hitungBarisBelanja handles negative margin and missing selling price', () => {
@@ -30,6 +45,8 @@ test('hitungBarisBelanja handles negative margin and missing selling price', () 
     hargaJualBaru: 9000,
   });
   assert.equal(loss.margin, -10);
+  assert.equal(loss.profitPerPcs, -1000);
+  assert.equal(loss.profitTotal, -3000);
 
   const noPrice = hitungBarisBelanja({
     isi: 10,
@@ -39,6 +56,56 @@ test('hitungBarisBelanja handles negative margin and missing selling price', () 
   });
   assert.equal(noPrice.hppBaru, 5000);
   assert.equal(noPrice.margin, null);
+  assert.equal(noPrice.profitPerPcs, null);
+  assert.equal(noPrice.profitTotal, null);
+});
+
+test('hitungRingkasanProfitCart sums only items with selling price set', () => {
+  const summary = hitungRingkasanProfitCart([
+    {
+      tempId: 'a',
+      productId: 'p1',
+      produkNama: 'Aice Choco Malt',
+      satuanNama: 'Dus',
+      isi: 50,
+      jumlahBeli: 3,
+      hargaBeliSatuan: 82000,
+      hargaJualBaru: 2000,
+      qtyPcs: 150,
+      hppBaru: 1640,
+      subtotal: 246000,
+    },
+    {
+      tempId: 'b',
+      productId: 'p2',
+      produkNama: 'Beng Beng',
+      satuanNama: 'Box',
+      isi: 17,
+      jumlahBeli: 1,
+      hargaBeliSatuan: 37000,
+      hargaJualBaru: 2500,
+      qtyPcs: 17,
+      hppBaru: 2176,
+      subtotal: 37000,
+    },
+    {
+      tempId: 'c',
+      productId: 'p3',
+      produkNama: 'Tanpa Harga Jual',
+      satuanNama: 'Pcs',
+      isi: 1,
+      jumlahBeli: 10,
+      hargaBeliSatuan: 5000,
+      hargaJualBaru: null,
+      qtyPcs: 10,
+      hppBaru: 5000,
+      subtotal: 50000,
+    },
+  ]);
+  assert.equal(summary.jumlahItemBerharga, 2);
+  assert.equal(summary.totalModalBerharga, 283000);
+  assert.equal(summary.totalProfit, 59500);
+  assert.equal(summary.marginPersen, 21);
 });
 
 test('konversiHargaSatuan converts between Dus and Pcs and falls back to product HPP', () => {

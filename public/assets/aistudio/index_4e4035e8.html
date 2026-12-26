@@ -7749,8 +7749,17 @@ function hitungBarisBelanja({ isi, jumlahBeli, hargaBeliSatuan, hargaJualBaru })
   const qtyPcs = roundQtyBelanja(jumlah * isiNum);
   const hppBaru = isiNum > 0 ? Math.round(hargaSatuan / isiNum) : 0;
   const subtotal = Math.round(jumlah * hargaSatuan);
-  const margin = hppBaru > 0 && hargaJual > 0 ? Math.round(((hargaJual - hppBaru) / hppBaru) * 100) : null;
-  return { isiNum, jumlah, hargaSatuan, hargaJual, qtyPcs, hppBaru, subtotal, margin };
+  const hasProfit = hppBaru > 0 && hargaJual > 0;
+  const margin = hasProfit ? Math.round(((hargaJual - hppBaru) / hppBaru) * 100) : null;
+  const profitPerPcs = hasProfit ? Math.round(hargaJual - hppBaru) : null;
+  const profitTotal = hasProfit && qtyPcs > 0 ? Math.round(hargaJual * qtyPcs - subtotal) : null;
+  return { isiNum, jumlah, hargaSatuan, hargaJual, qtyPcs, hppBaru, subtotal, margin, profitPerPcs, profitTotal };
+}
+function formatProfitRp(nominal) {
+  const n = Math.round(Number(nominal) || 0);
+  if (n > 0) return `+${rupiah(n)}`;
+  if (n < 0) return `-${rupiah(Math.abs(n))}`;
+  return rupiah(0);
 }
 function konversiHargaSatuanBelanja({ hargaLama, isiLama, isiBaru, hppProduk }) {
   const safeIsiLama = Math.max(1, Number(isiLama) || 1);
@@ -8043,6 +8052,19 @@ function BelanjaStokFullScreen({ products, photos, suppliers, onFinalisasi, onCr
 
   const totalHitung = cart.reduce((s, it) => s + (Number(it.subtotal) || 0), 0);
   const totalPcsAll = roundQtyBelanja(cart.reduce((s, it) => s + (Number(it.qtyPcs) || 0), 0));
+  const profitSummary = cart.reduce((acc, it) => {
+    const hargaJual = Number(it.hargaJualBaru) || 0;
+    const hppBaru = Number(it.hppBaru) || 0;
+    const qtyPcs = Number(it.qtyPcs) || 0;
+    const subtotal = Number(it.subtotal) || 0;
+    if (hargaJual > 0 && hppBaru > 0 && qtyPcs > 0) {
+      acc.totalProfit += Math.round(hargaJual * qtyPcs - subtotal);
+      acc.totalModal += subtotal;
+      acc.count += 1;
+    }
+    return acc;
+  }, { totalProfit: 0, totalModal: 0, count: 0 });
+  const totalMarginPersen = profitSummary.totalModal > 0 ? Math.round((profitSummary.totalProfit / profitSummary.totalModal) * 100) : null;
   const hasInvalidCartItem = cart.some((it) => !(Number(it.jumlahBeli) > 0) || !(Number(it.hargaBeliSatuan) > 0));
   const bisaSimpan = cart.length > 0 && !hasInvalidCartItem && !saving && (!usingNew || newSupplierName.trim());
 
@@ -8254,14 +8276,30 @@ function BelanjaStokFullScreen({ products, photos, suppliers, onFinalisasi, onCr
             ),
           ),
           // Live calculation strip
-          h("div", { style: { background: "#F2F7F6", border: "1px solid #D6E7E3", borderRadius: 8, padding: "8px 10px", marginBottom: 12, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 } },
-            h("div", { style: { fontSize: 12, color: COLORS.ink, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 } },
-              h("strong", null, `= ${activeCalc.qtyPcs} pcs`),
-              h("span", { style: { color: COLORS.sub } }, "·"),
-              h("span", null, `HPP ${rupiah(activeCalc.hppBaru)}/pcs`),
-              activeCalc.margin !== null ? renderMarginBadge(activeCalc.margin) : null,
+          h("div", { style: { background: "#F2F7F6", border: "1px solid #D6E7E3", borderRadius: 8, padding: "8px 10px", marginBottom: 12, display: "flex", flexDirection: "column", gap: 5 } },
+            h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6 } },
+              h("div", { style: { fontSize: 12, color: COLORS.ink, display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 } },
+                h("strong", null, `= ${activeCalc.qtyPcs} pcs`),
+                h("span", { style: { color: COLORS.sub } }, "·"),
+                h("span", null, `HPP ${rupiah(activeCalc.hppBaru)}/pcs`),
+              ),
+              h("div", { style: { fontSize: 13.5, fontWeight: 800, color: COLORS.tealDark } }, rupiah(activeCalc.subtotal)),
             ),
-            h("div", { style: { fontSize: 13.5, fontWeight: 800, color: COLORS.tealDark } }, rupiah(activeCalc.subtotal)),
+            activeCalc.profitTotal !== null ? h("div", {
+              style: {
+                display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 6,
+                borderTop: "1px dashed #CBE0DB", paddingTop: 5, fontSize: 11.5,
+                color: activeCalc.profitTotal < 0 ? COLORS.danger : activeCalc.profitTotal === 0 ? "#9C6500" : COLORS.tealDark,
+              },
+            },
+              h("span", { style: { fontWeight: 700 } },
+                `${activeCalc.profitTotal < 0 ? "Est. Rugi" : "Est. Profit"}: ${formatProfitRp(activeCalc.profitPerPcs)}/pcs`,
+              ),
+              h("span", { style: { display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 800 } },
+                `Total ${formatProfitRp(activeCalc.profitTotal)}`,
+                renderMarginBadge(activeCalc.margin),
+              ),
+            ) : null,
           ),
           h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
             h("button", {
@@ -8309,7 +8347,10 @@ function BelanjaStokFullScreen({ products, photos, suppliers, onFinalisasi, onCr
                 const prod = products.find((p) => p.id === it.productId);
                 const rowSatuanOpts = getSatuanOptions(prod);
                 const matchedOpt = rowSatuanOpts.find((s) => (it.satuanId && s.id === it.satuanId) || (s.nama === it.satuanNama && Number(s.isi) === Number(it.isi))) || rowSatuanOpts[0];
-                const rowMargin = it.hppBaru > 0 && it.hargaJualBaru > 0 ? Math.round(((it.hargaJualBaru - it.hppBaru) / it.hppBaru) * 100) : null;
+                const rowHasProfit = it.hppBaru > 0 && it.hargaJualBaru > 0;
+                const rowMargin = rowHasProfit ? Math.round(((it.hargaJualBaru - it.hppBaru) / it.hppBaru) * 100) : null;
+                const rowProfitPerPcs = rowHasProfit ? Math.round(it.hargaJualBaru - it.hppBaru) : null;
+                const rowProfitTotal = rowHasProfit && it.qtyPcs > 0 ? Math.round(it.hargaJualBaru * it.qtyPcs - it.subtotal) : null;
                 const rowInvalid = !(Number(it.jumlahBeli) > 0) || !(Number(it.hargaBeliSatuan) > 0);
                 const isSatuanBesar = Number(it.isi) > 1;
 
@@ -8431,13 +8472,27 @@ function BelanjaStokFullScreen({ products, photos, suppliers, onFinalisasi, onCr
                       ),
                     ),
                     // Summary footer
-                    h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", borderTop: `1px dashed ${COLORS.border}`, paddingTop: 6, fontSize: 11.5, gap: 6, flexWrap: "wrap" } },
-                      h("div", { style: { color: COLORS.sub, display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" } },
-                        h("strong", { style: { color: COLORS.ink } }, `= ${it.qtyPcs} pcs`),
-                        h("span", null, `· HPP ${rupiah(it.hppBaru)}/pcs`),
-                        rowMargin !== null ? renderMarginBadge(rowMargin) : null,
+                    h("div", { style: { borderTop: `1px dashed ${COLORS.border}`, paddingTop: 6, fontSize: 11.5, display: "flex", flexDirection: "column", gap: 4 } },
+                      h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap" } },
+                        h("div", { style: { color: COLORS.sub, display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap" } },
+                          h("strong", { style: { color: COLORS.ink } }, `= ${it.qtyPcs} pcs`),
+                          h("span", null, `· HPP ${rupiah(it.hppBaru)}/pcs`),
+                        ),
+                        h("div", { style: { fontSize: 13.5, fontWeight: 800, color: COLORS.tealDark } }, rupiah(it.subtotal)),
                       ),
-                      h("div", { style: { fontSize: 13.5, fontWeight: 800, color: COLORS.tealDark } }, rupiah(it.subtotal)),
+                      rowProfitTotal !== null ? h("div", {
+                        style: {
+                          display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap",
+                          fontSize: 11, fontWeight: 700,
+                          color: rowProfitTotal < 0 ? COLORS.danger : rowProfitTotal === 0 ? "#9C6500" : COLORS.tealDark,
+                        },
+                      },
+                        h("span", null, `${rowProfitTotal < 0 ? "Est. Rugi" : "Est. Profit"}: ${formatProfitRp(rowProfitPerPcs)}/pcs`),
+                        h("span", { style: { display: "inline-flex", alignItems: "center", gap: 4 } },
+                          `Total ${formatProfitRp(rowProfitTotal)}`,
+                          renderMarginBadge(rowMargin),
+                        ),
+                      ) : null,
                     ),
                     rowInvalid ? h("div", { style: { fontSize: 10.5, color: COLORS.danger, marginTop: 4, fontWeight: 600 } }, "Isi jumlah & harga beli lebih dari 0.") : null,
                   );
@@ -8496,6 +8551,12 @@ function BelanjaStokFullScreen({ products, photos, suppliers, onFinalisasi, onCr
                             )
                           : h("span", { style: { opacity: 0.85 } }, "Jual tidak diubah"),
                       ),
+                      rowProfitTotal !== null ? h("div", {
+                        style: {
+                          fontSize: 11, fontWeight: 700, marginTop: 2, lineHeight: 1.35,
+                          color: rowProfitTotal < 0 ? COLORS.danger : rowProfitTotal === 0 ? "#9C6500" : COLORS.tealDark,
+                        },
+                      }, `${rowProfitTotal < 0 ? "Est. Rugi" : "Est. Profit"} ${formatProfitRp(rowProfitPerPcs)}/pcs · Total ${formatProfitRp(rowProfitTotal)}`) : null,
                     ),
                   ),
                   // Row 2: Direct Sat-set Qty Stepper + Subtotal
@@ -8528,6 +8589,23 @@ function BelanjaStokFullScreen({ products, photos, suppliers, onFinalisasi, onCr
             ),
         // Sticky Cart Footer
         h("div", { style: { borderTop: `1px dashed ${COLORS.border}`, paddingTop: 10, marginTop: "auto" } },
+          profitSummary.count > 0 ? h("div", {
+            style: {
+              display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexWrap: "wrap",
+              background: profitSummary.totalProfit < 0 ? "#FDECEC" : profitSummary.totalProfit === 0 ? "#FEF5E7" : "#EDF6F4",
+              border: `1px solid ${profitSummary.totalProfit < 0 ? "#F5C6CB" : profitSummary.totalProfit === 0 ? "#F2DCAB" : "#CDE4DE"}`,
+              borderRadius: 7, padding: "6px 9px", marginBottom: 8, fontSize: 12,
+              color: profitSummary.totalProfit < 0 ? COLORS.danger : profitSummary.totalProfit === 0 ? "#9C6500" : COLORS.tealDark,
+            },
+          },
+            h("span", { style: { fontWeight: 600 } },
+              `${profitSummary.totalProfit < 0 ? "Est. Rugi Total" : "Est. Profit Total"}${profitSummary.count < cart.length ? ` (${profitSummary.count}/${cart.length} barang)` : ""}`,
+            ),
+            h("span", { style: { display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 800 } },
+              formatProfitRp(profitSummary.totalProfit),
+              totalMarginPersen !== null ? renderMarginBadge(totalMarginPersen) : null,
+            ),
+          ) : null,
           h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "baseline", fontWeight: 800, fontSize: 15, marginBottom: 10 } },
             h("span", null, "Total Hitung"),
             h("span", { style: { color: COLORS.tealDark } }, rupiah(totalHitung)),
