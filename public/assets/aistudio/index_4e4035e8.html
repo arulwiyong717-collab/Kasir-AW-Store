@@ -14,6 +14,7 @@
 <title>Kasir AW Store</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+<script src="/assets/aistudio/ai_assistant.js"></script>
 <link rel="prefetch" href="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js" as="script">
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-app-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.7.1/firebase-database-compat.js"></script>
@@ -4675,7 +4676,7 @@ function StaffManager({ staffList, onAdd, onUpdate, onRemove }) {
   );
 }
 
-function CadanganTab({ kasirTampilan, onChangeKasirTampilan, layarPenuh, onChangeLayarPenuh, jagaLayarNyala, onChangeJagaLayarNyala, isStandalone, canInstallPwa, onInstallPwa, onToggleFullscreen, isFs, sidOpsi = {}, onChangeSidOpsi, lastExportAt, exporting, restoring, backupMsg, onFullExport, onRestore, onExportExcel, onExcelFile, backupIntervalDays, onChangeInterval, onOpenReset, namaToko, onChangeNamaToko, alamatToko = "", telpToko = "", logoToko = "", catatanStruk = "", onChangeStoreInfo, ownerPin, onChangeOwnerPin, staffList, onAddStaff, onUpdateStaff, onRemoveStaff, izinkanStokMinusGlobal, onChangeIzinkanStokMinusGlobal, onCariKasHantu }) {
+function CadanganTab({ kasirTampilan, onChangeKasirTampilan, layarPenuh, onChangeLayarPenuh, jagaLayarNyala, onChangeJagaLayarNyala, isStandalone, canInstallPwa, onInstallPwa, onToggleFullscreen, isFs, sidOpsi = {}, onChangeSidOpsi, lastExportAt, exporting, restoring, backupMsg, onFullExport, onRestore, onExportExcel, onExcelFile, backupIntervalDays, onChangeInterval, onOpenReset, namaToko, onChangeNamaToko, alamatToko = "", telpToko = "", logoToko = "", catatanStruk = "", onChangeStoreInfo, ownerPin, onChangeOwnerPin, staffList, onAddStaff, onUpdateStaff, onRemoveStaff, izinkanStokMinusGlobal, onChangeIzinkanStokMinusGlobal, onCariKasHantu, buildDailyRecapText }) {
   const restoreRef = useRef(null);
   const excelRef = useRef(null);
   const logoRef = useRef(null);
@@ -4827,6 +4828,8 @@ function CadanganTab({ kasirTampilan, onChangeKasirTampilan, layarPenuh, onChang
       h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Daftarkan nama kasir yang kerja di toko ini. Kalau daftar ini terisi, saat \"Buka Shift\" nama kasir dipilih dari sini (bukan ketik bebas) — supaya rekap \"per Kasir\" di tab Laporan akurat dan bisa dipertanggungjawabkan."),
       h(StaffManager, { staffList, onAdd: onAddStaff, onUpdate: onUpdateStaff, onRemove: onRemoveStaff }),
     ),
+
+    window.AWTelegramSettingsCard ? h(window.AWTelegramSettingsCard, { buildDailyRecapText }) : null,
 
     h("div", { style: cardStyle },
       h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Cadangan Data (Backup)"),
@@ -14184,6 +14187,7 @@ function KasirAWStore() {
   const [showQuickCatatan, setShowQuickCatatan] = useState(false);
   const [catatanToast, setCatatanToast] = useState("");
   const { notes: catatanList, loading: loadingCatatan, saveNote: saveCatatan, toggleDone: toggleCatatanDone, deleteNote: deleteCatatan } = useCatatanSistem();
+  const { wallets: aiWallets } = useDompetKeuangan(todayStr().slice(0, 7), false);
   const openCatatanCount = useMemo(() => catatanList.filter((n) => !n.done).length, [catatanList]);
   const notifyCatatan = (msg) => { setCatatanToast(msg); setTimeout(() => setCatatanToast((cur) => (cur === msg ? "" : cur)), 2800); };
   const [cashGiven, setCashGiven] = useState("");
@@ -18181,6 +18185,30 @@ function KasirAWStore() {
         staffList, onAddStaff: addStaff, onUpdateStaff: updateStaff, onRemoveStaff: removeStaff,
         izinkanStokMinusGlobal, onChangeIzinkanStokMinusGlobal: saveIzinkanStokMinusGlobal,
         onCariKasHantu: runCariKasHantu,
+        buildDailyRecapText: () => {
+          const dStr = todayStr();
+          const sales = (todayTx || []).filter((t) => t && t._kind !== "pribadi");
+          const pribadi = (todayTx || []).filter((t) => t && t._kind === "pribadi");
+          const omzet = sales.reduce((s, t) => s + (Number(t.total) || 0), 0);
+          const tunai = sales.filter((t) => (t.metodeBayar || "tunai") === "tunai").reduce((s, t) => s + (Number(t.total) || 0), 0);
+          const nonTunai = omzet - tunai;
+          const tally = {};
+          sales.forEach((t) => (t.items || []).forEach((it) => {
+            const k = it.name || it.id;
+            tally[k] = (tally[k] || 0) + (Number(it.qty) || 1);
+          }));
+          const topItems = Object.entries(tally).sort((a, b) => b[1] - a[1]).slice(0, 3);
+          const lowStock = (products || []).filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3)).slice(0, 5);
+          const lines = [
+            `Rekap ${namaToko || "AW Store"} (${dStr})`,
+            `• Transaksi: ${sales.length}x | Omzet: ${rupiah(omzet)}`,
+            `• Tunai: ${rupiah(tunai)} | Non-Tunai: ${rupiah(nonTunai)}`,
+          ];
+          if (topItems.length) lines.push(`• Terlaris: ${topItems.map(([n, q]) => `${n} (${q})`).join(", ")}`);
+          if (lowStock.length) lines.push(`• Stok menipis: ${lowStock.map((p) => `${p.name} (sisa ${p.stock || 0})`).join(", ")}`);
+          if (pribadi.length) lines.push(`• Ambil pribadi: ${pribadi.map((p) => `${p.penerima || "Keluarga"} (${(p.items || []).map((i) => `${i.name} x${i.qty}`).join(", ")})`).join("; ")}`);
+          return lines.join("\n");
+        },
       }) : null,
       tab === "catatan" ? h(CatatanTab, {
         notes: catatanList, loading: loadingCatatan,
@@ -18338,6 +18366,260 @@ function KasirAWStore() {
       namaToko,
       onAssignBarcodes: assignBarcodesToProducts,
       onClose: () => setLabelPrintState(null),
+    }) : null,
+
+    window.AWAssistantWidget ? h(window.AWAssistantWidget, {
+      api: {
+        isOwnerUnlocked,
+        requestBosUnlock: () => { setBosPinInput(""); setBosPinErr(""); setBosModal(ownerPin ? "pin" : "belumpin"); },
+        notify: notifyCatatan,
+        getContextSnapshot: (aliases, includePrivate) => {
+          const allowBoss = Boolean(includePrivate || isOwnerUnlocked);
+          const sales = (todayTx || []).filter((t) => t && t._kind !== "pribadi");
+          const omzet = sales.reduce((s, t) => s + (Number(t.total) || 0), 0);
+          const tunai = sales.filter((t) => (t.metodeBayar || "tunai") === "tunai").reduce((s, t) => s + (Number(t.total) || 0), 0);
+          const profit = sales.reduce((s, t) => s + (Number(t.total) || 0) - (t.items || []).reduce((hs, it) => hs + (Number(it.hpp) || 0) * (Number(it.qty) || 0), 0), 0);
+          return {
+            storeName: namaToko || "AW Store",
+            mode: allowBoss ? "bos" : "karyawan",
+            currentTab: tab,
+            products: (products || []).map((p) => ({
+              id: p.id, name: p.name, price: p.price, hpp: allowBoss ? p.hpp : undefined, stock: p.stock, category: p.category, barcodes: p.barcodes || [],
+            })),
+            wallets: allowBoss ? (aiWallets || []).map((w) => ({ id: w.id, name: w.name, cash: w.cash, digital: w.digital, total: w.total, includeInTotal: w.includeInTotal, linkedToStore: w.linkedToStore })) : [],
+            aliases: aliases || {},
+            staffNames: [...new Set([...(staffList || []).map((s) => s.nama).filter(Boolean), ...PENERIMA_PRIBADI_OPTIONS, "Putri", "Ibu", "Adik"])],
+            suppliers: (suppliers || []).map((s) => s.nama).filter(Boolean),
+            todayStats: { salesCount: sales.length, omzet, tunai, nonTunai: omzet - tunai, pengeluaran: 0, profit: allowBoss ? profit : undefined },
+          };
+        },
+        answerInfoQuery: (action, isBos) => {
+          const topic = action && action.infoTopic;
+          const sales = (todayTx || []).filter((t) => t && t._kind !== "pribadi");
+          const pribadi = (todayTx || []).filter((t) => t && t._kind === "pribadi");
+          const omzet = sales.reduce((s, t) => s + (Number(t.total) || 0), 0);
+          const tunai = sales.filter((t) => (t.metodeBayar || "tunai") === "tunai").reduce((s, t) => s + (Number(t.total) || 0), 0);
+          if (topic === "profit" || topic === "wallets" || topic === "daily_recap") {
+            if (!isBos) return "Info profit, saldo dompet pribadi, dan rekap penuh hanya bisa dilihat di Mode Bos (masukkan PIN dulu).";
+          }
+          if (topic === "price" || topic === "stock") {
+            const q = String(action.productQuery || "").toLowerCase().trim();
+            const found = (products || []).find((p) => p.name.toLowerCase().includes(q));
+            if (!found) return `Produk "${action.productQuery || ""}" belum ketemu di daftar.`;
+            return `${found.name}: harga jual ${rupiah(found.price)}, stok ${found.trackStock ? (found.stock || 0) : "tidak dilacak"}.`;
+          }
+          if (topic === "low_stock") {
+            const low = (products || []).filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3)).slice(0, 8);
+            if (!low.length) return "Semua stok barang masih aman!";
+            return `Stok menipis (${low.length} barang):\n` + low.map((p) => `• ${p.name}: sisa ${p.stock || 0}`).join("\n");
+          }
+          if (topic === "pribadi_today") {
+            if (!pribadi.length) return "Belum ada catatan pengambilan pribadi hari ini.";
+            return "Pengambilan pribadi hari ini:\n" + pribadi.map((p) => `• ${p.penerima}: ${(p.items || []).map((i) => `${i.name} x${i.qty}`).join(", ")}`).join("\n");
+          }
+          if (topic === "wallets") {
+            const inc = (aiWallets || []).filter((w) => w.includeInTotal !== false);
+            const totalInc = inc.reduce((s, w) => s + (w.total || 0), 0);
+            return `Total Dompet (dalam Total): ${rupiah(totalInc)}\n` + (aiWallets || []).map((w) => `• ${w.name}: ${rupiah(w.total)} (Tunai ${rupiah(w.cash)} · Saldo ${rupiah(w.digital)})`).join("\n");
+          }
+          if (topic === "profit") {
+            const profit = sales.reduce((s, t) => s + (Number(t.total) || 0) - (t.items || []).reduce((hs, it) => hs + (Number(it.hpp) || 0) * (Number(it.qty) || 0), 0), 0);
+            return `Hari ini (${sales.length}x transaksi): Omzet ${rupiah(omzet)}, estimasi laba kotor ${rupiah(profit)}.`;
+          }
+          if (topic === "daily_recap") {
+            const low = (products || []).filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3)).slice(0, 5);
+            const profit = sales.reduce((s, t) => s + (Number(t.total) || 0) - (t.items || []).reduce((hs, it) => hs + (Number(it.hpp) || 0) * (Number(it.qty) || 0), 0), 0);
+            return [
+              `Rekap ${namaToko || "AW Store"} hari ini:`,
+              `• Transaksi: ${sales.length}x | Omzet: ${rupiah(omzet)}`,
+              `• Tunai: ${rupiah(tunai)} | Non-Tunai: ${rupiah(omzet - tunai)}`,
+              `• Est. Laba Kotor: ${rupiah(profit)}`,
+              low.length ? `• Stok menipis: ${low.map((p) => `${p.name} (${p.stock || 0})`).join(", ")}` : "• Stok aman semua",
+              pribadi.length ? `• Ambil pribadi: ${pribadi.map((p) => `${p.penerima} (${(p.items || []).map((i) => `${i.name} x${i.qty}`).join(", ")})`).join("; ")}` : "• Belum ada ambil pribadi",
+            ].join("\n");
+          }
+          return `Penjualan hari ini: ${sales.length}x transaksi, total ${rupiah(omzet)} (Tunai ${rupiah(tunai)}, Non-Tunai ${rupiah(omzet - tunai)}).`;
+        },
+        executeAssistantAction: async (cmd) => {
+          if (cmd.type === "add_to_cart") {
+            const addedLines = [];
+            setCart((prev) => {
+              let next = [...prev];
+              cmd.items.forEach(({ product, qty }) => {
+                const idx = next.findIndex((l) => l.id === product.id && !l.satuanId);
+                if (idx >= 0) {
+                  next[idx] = { ...next[idx], qty: next[idx].qty + qty };
+                } else {
+                  const lineId = uid();
+                  next.push({
+                    lineId, id: product.id, name: product.name, price: Number(product.price) || 0,
+                    basePrice: Number(product.price) || 0, hpp: Number(product.hpp) || 0, qty, isi: 1,
+                    trackStock: !!product.trackStock, konsinyasi: !!product.konsinyasi,
+                  });
+                }
+                addedLines.push({ productId: product.id, qty });
+              });
+              return next;
+            });
+            return { kind: "cart", addedLines };
+          }
+          if (cmd.type === "record_pribadi") {
+            const dateStr = todayStr();
+            const mappedItems = cmd.items.map(({ product, qty }) => ({
+              id: product.id, name: product.name, qty, price: Number(product.price) || 0, hpp: Number(product.hpp) || 0, isi: 1,
+              konsinyasi: !!product.konsinyasi, konsinyasiSupplierId: product.konsinyasiSupplierId || null,
+            }));
+            const totalHargaJual = mappedItems.reduce((s, it) => s + it.price * it.qty, 0);
+            const totalHpp = mappedItems.reduce((s, it) => s + it.hpp * it.qty, 0);
+            const entry = {
+              id: uid(), time: new Date().toISOString(),
+              penerima: cmd.penerima || PENERIMA_PRIBADI_OPTIONS[0],
+              keterangan: cmd.keterangan || "",
+              items: mappedItems, totalHargaJual, totalHpp,
+              kasir: shiftActive ? (shiftActive.kasir || null) : null,
+            };
+            const key = `pribadi:${dateStr}`;
+            const res = await window.storage.get(key).catch(() => null);
+            const existing = res ? JSON.parse(res.value) : [];
+            await window.storage.set(key, JSON.stringify([...existing, entry]));
+            const snapLines = cmd.items.map(({ product, qty }) => ({ id: product.id, name: product.name, qty, isi: 1, trackStock: !!product.trackStock, hpp: Number(product.hpp) || 0, konsinyasi: !!product.konsinyasi, konsinyasiSupplierId: product.konsinyasiSupplierId || null }));
+            await deductStockForCart(snapLines);
+            await accrueKonsinyasi(snapLines);
+            loadTodayTx();
+            return { kind: "pribadi", dateStr, entryId: entry.id, deltas: mappedItems.map((i) => ({ id: i.id, delta: i.qty })) };
+          }
+          if (cmd.type === "add_wallet_tx") {
+            const saved = await dkSaveTx({
+              kind: cmd.kind,
+              walletId: cmd.wallet.id,
+              toWalletId: cmd.toWallet ? cmd.toWallet.id : null,
+              pocket: cmd.pocket === "saldo" ? "digital" : "tunai",
+              toPocket: cmd.pocket === "saldo" ? "digital" : "tunai",
+              amount: cmd.amount,
+              category: cmd.category,
+              note: cmd.note,
+              syncToKas: cmd.wallet.id === DK_DEFAULT_WALLET_ID && (cmd.kind === "masuk" || cmd.kind === "keluar"),
+            }, null, aiWallets, addKasEntry, deleteKasEntryById);
+            return { kind: "wallet_tx", tx: saved };
+          }
+          if (cmd.type === "adjust_wallet") {
+            const prevCash = Number(cmd.wallet.cash) || 0;
+            const prevDigital = Number(cmd.wallet.digital) || 0;
+            const nextCash = cmd.targetCash !== null && Number.isFinite(cmd.targetCash) ? cmd.targetCash : prevCash;
+            const nextDigital = cmd.targetDigital !== null && Number.isFinite(cmd.targetDigital) ? cmd.targetDigital : prevDigital;
+            await dkAdjustWalletBalance(cmd.wallet, nextCash, nextDigital, true, cmd.note || "Asisten AI");
+            return { kind: "adjust_wallet", walletId: cmd.wallet.id, prevCash, prevDigital, linkedToStore: !!cmd.wallet.linkedToStore };
+          }
+          if (cmd.type === "purchase_stock") {
+            const prevProducts = products.map((p) => ({ ...p }));
+            const updated = [...products];
+            let totalSpent = cmd.totalCost || 0;
+            let computed = 0;
+            const dateStr = todayStr();
+            const hppKey = `riwayat-hpp:${dateStr}`;
+            const hr = await window.storage.get(hppKey).catch(() => null);
+            const hppExisting = hr ? JSON.parse(hr.value) : [];
+            const newRecords = [];
+            for (const it of cmd.items) {
+              const cost = (Number(it.unitCost) || 0) * it.qty;
+              computed += cost;
+              if (it.product) {
+                const idx = updated.findIndex((p) => p.id === it.product.id);
+                if (idx >= 0) {
+                  updated[idx] = {
+                    ...updated[idx],
+                    stock: (Number(updated[idx].stock) || 0) + it.qty,
+                    hpp: it.unitCost > 0 ? it.unitCost : updated[idx].hpp,
+                    price: it.updateSellPrice && it.suggestedPrice ? it.suggestedPrice : updated[idx].price,
+                  };
+                  newRecords.push({
+                    id: uid(), waktu: new Date().toISOString(), produkId: updated[idx].id, produkNama: updated[idx].name,
+                    supplierNama: cmd.supplierName || "", qty: it.qty, hpp: it.unitCost || updated[idx].hpp, totalBiaya: cost,
+                  });
+                }
+              }
+            }
+            if (!totalSpent) totalSpent = computed;
+            await saveProducts(updated);
+            if (newRecords.length) {
+              await window.storage.set(hppKey, JSON.stringify([...hppExisting, ...newRecords]));
+              setHppHistory((prev) => [...newRecords, ...prev]);
+            }
+            let kasRes = null;
+            if (totalSpent > 0) {
+              kasRes = await addKasEntry({ type: "keluar", kategori: "Belanja Produk (Stok)", keterangan: `Belanja nota AI${cmd.supplierName ? ` (${cmd.supplierName})` : ""}`, jumlah: totalSpent, supplier: cmd.supplierName || "", sumber: "laci" });
+            }
+            return { kind: "purchase_stock", prevProducts, dateStr, recordIds: newRecords.map((r) => r.id), kasRes };
+          }
+          if (cmd.type === "create_product") {
+            const np = {
+              id: uid(), name: (cmd.productName || cmd.summary || "Produk Baru").trim(),
+              price: Math.max(0, Number(cmd.price) || 0), hpp: Math.max(0, Number(cmd.hpp) || 0),
+              stock: Math.max(0, Number(cmd.stock) || 0), stokMinimal: 3, trackStock: true,
+              category: cmd.category || "Umum", barcodes: [], favorite: false, wholesale: [], satuanList: [], satuanBeliList: [],
+            };
+            await saveProducts([...products, np]);
+            return { kind: "create_product", productId: np.id };
+          }
+          if (cmd.type === "update_product_price" && cmd.product) {
+            const prevPrice = cmd.product.price;
+            const prevHpp = cmd.product.hpp;
+            await saveProducts(products.map((p) => (p.id === cmd.product.id ? {
+              ...p,
+              price: cmd.price ? Number(cmd.price) : p.price,
+              hpp: cmd.hpp ? Number(cmd.hpp) : p.hpp,
+            } : p)));
+            return { kind: "update_price", productId: cmd.product.id, prevPrice, prevHpp };
+          }
+          if (cmd.type === "add_note") {
+            await saveCatatan({ id: null, area: cmd.area || "Umum", text: cmd.text || "", priority: "sedang" });
+            return { kind: "note" };
+          }
+          if (cmd.type === "delete_tx") {
+            setShowTodayHistory(true);
+            return { message: "Riwayat Transaksi dibuka. Silakan pilih transaksi yang ingin dihapus dengan izin Bos." };
+          }
+          return {};
+        },
+        undoAssistantAction: async (u) => {
+          if (!u) return;
+          if (u.kind === "cart" && Array.isArray(u.addedLines)) {
+            setCart((prev) => {
+              let next = [...prev];
+              u.addedLines.forEach(({ productId, qty }) => {
+                const idx = next.findIndex((l) => l.id === productId);
+                if (idx >= 0) {
+                  const left = next[idx].qty - qty;
+                  if (left <= 0) next.splice(idx, 1);
+                  else next[idx] = { ...next[idx], qty: left };
+                }
+              });
+              return next;
+            });
+          } else if (u.kind === "pribadi") {
+            const key = `pribadi:${u.dateStr}`;
+            const res = await window.storage.get(key).catch(() => null);
+            const arr = res ? JSON.parse(res.value) : [];
+            await window.storage.set(key, JSON.stringify(arr.filter((x) => x.id !== u.entryId)));
+            if (Array.isArray(u.deltas) && u.deltas.length) {
+              await adjustStockByDeltas(u.deltas);
+            }
+            loadTodayTx();
+          } else if (u.kind === "wallet_tx" && u.tx) {
+            await dkDeleteTx(u.tx, aiWallets, deleteKasEntryById);
+          } else if (u.kind === "adjust_wallet") {
+            const target = (aiWallets || []).find((w) => w.id === u.walletId);
+            if (target) await dkAdjustWalletBalance(target, u.prevCash, u.prevDigital, false, "");
+          } else if (u.kind === "purchase_stock") {
+            if (Array.isArray(u.prevProducts)) await saveProducts(u.prevProducts);
+            if (u.kasRes && u.kasRes.id) await deleteKasEntryById(u.kasRes.dateStr, u.kasRes.id);
+          } else if (u.kind === "create_product" && u.productId) {
+            await saveProducts(products.filter((p) => p.id !== u.productId));
+          } else if (u.kind === "update_price" && u.productId) {
+            await saveProducts(products.map((p) => (p.id === u.productId ? { ...p, price: u.prevPrice, hpp: u.prevHpp } : p)));
+          }
+        },
+      },
     }) : null,
   );
 }

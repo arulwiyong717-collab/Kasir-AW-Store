@@ -1,7 +1,7 @@
 {
   "name": "Kasir",
   "description": "Aplikasi sistem kasir",
-  "requestFramePermissions": ["camera"],
+  "requestFramePermissions": ["camera", "microphone"],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
   ]
