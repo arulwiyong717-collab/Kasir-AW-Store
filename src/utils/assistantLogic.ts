@@ -296,3 +296,84 @@ export function formatDailyRecapText(input: DailyRecapInput): string {
   }
   return lines.join("\n");
 }
+
+export type RouterProviderType = "server" | "openai" | "gemini";
+
+export interface RouterProviderConfig {
+  id: string;
+  name: string;
+  type: RouterProviderType;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  enabled: boolean;
+}
+
+export function shouldFailoverStatus(status: number): boolean {
+  if (status === 401 || status === 403 || status === 404 || status === 408 || status === 429) {
+    return true;
+  }
+  return status >= 500 && status <= 599;
+}
+
+export function computeCooldownMs(status: number): number {
+  if (status === 429) return 60_000;
+  if (status === 404) return 10 * 60_000;
+  if (status === 401 || status === 403) return 5 * 60_000;
+  return 20_000;
+}
+
+export function isProviderInCooldown(cooldownUntil: number | undefined, now = Date.now()): boolean {
+  return typeof cooldownUntil === "number" && cooldownUntil > now;
+}
+
+export function orderRouterProviders(
+  providers: RouterProviderConfig[],
+  cooldownMap: Record<string, number> = {},
+  now = Date.now(),
+): RouterProviderConfig[] {
+  const enabled = (Array.isArray(providers) ? providers : []).filter((p) => p && p.enabled);
+  const ready = enabled.filter((p) => !isProviderInCooldown(cooldownMap[p.id], now));
+  const cooling = enabled
+    .filter((p) => isProviderInCooldown(cooldownMap[p.id], now))
+    .sort((a, b) => (cooldownMap[a.id] || 0) - (cooldownMap[b.id] || 0));
+  return [...ready, ...cooling];
+}
+
+export function extractJsonObject(raw: string): Record<string, unknown> {
+  const s = String(raw || "").trim();
+  if (!s) return {};
+  try {
+    const direct = JSON.parse(s);
+    if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+      return direct as Record<string, unknown>;
+    }
+  } catch {
+    // Try extracting fenced block or first balanced object
+  }
+  const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) {
+    try {
+      const parsed = JSON.parse(fenced[1].trim());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  const start = s.indexOf("{");
+  const end = s.lastIndexOf("}");
+  if (start !== -1 && end > start) {
+    try {
+      const parsed = JSON.parse(s.slice(start, end + 1));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+

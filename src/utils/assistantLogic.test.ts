@@ -9,8 +9,13 @@ import {
   validateTelegramToken,
   maskSecretTail,
   formatDailyRecapText,
+  shouldFailoverStatus,
+  computeCooldownMs,
+  orderRouterProviders,
+  extractJsonObject,
   type AssistantProduct,
   type AssistantWallet,
+  type RouterProviderConfig,
 } from "./assistantLogic.ts";
 
 const sampleProducts: AssistantProduct[] = [
@@ -113,3 +118,43 @@ test("formatDailyRecapText produces readable Indonesian closing summary", () => 
   assert.ok(txt.includes("Indomie Goreng (10)"));
   assert.ok(txt.includes("Putri (Es Krim 1)"));
 });
+
+test("shouldFailoverStatus flags rate limits, missing routes, auth, and server errors", () => {
+  assert.equal(shouldFailoverStatus(429), true);
+  assert.equal(shouldFailoverStatus(404), true);
+  assert.equal(shouldFailoverStatus(401), true);
+  assert.equal(shouldFailoverStatus(408), true);
+  assert.equal(shouldFailoverStatus(502), true);
+  assert.equal(shouldFailoverStatus(503), true);
+  assert.equal(shouldFailoverStatus(400), false);
+  assert.equal(shouldFailoverStatus(200), false);
+});
+
+test("computeCooldownMs applies longer cooldown to rate limits and missing server routes", () => {
+  assert.equal(computeCooldownMs(429), 60_000);
+  assert.equal(computeCooldownMs(404), 600_000);
+  assert.equal(computeCooldownMs(503), 20_000);
+});
+
+test("orderRouterProviders skips disabled entries and moves cooled-down providers behind ready ones", () => {
+  const list: RouterProviderConfig[] = [
+    { id: "server", name: "Server", type: "server", enabled: true },
+    { id: "openrouter", name: "OpenRouter", type: "openai", baseUrl: "https://openrouter.ai/api/v1/chat/completions", apiKey: "k", model: "m", enabled: true },
+    { id: "groq", name: "Groq", type: "openai", baseUrl: "https://api.groq.com/openai/v1/chat/completions", apiKey: "k", model: "m", enabled: true },
+    { id: "off", name: "Disabled", type: "openai", enabled: false },
+  ];
+  const now = 1_000_000;
+  const ordered = orderRouterProviders(list, { server: now + 30_000, groq: now - 1000 }, now);
+  assert.deepEqual(ordered.map((p) => p.id), ["openrouter", "groq", "server"]);
+});
+
+test("extractJsonObject parses plain, markdown-fenced, and wrapped JSON responses", () => {
+  assert.deepEqual(extractJsonObject('{"replyText":"Siap"}'), { replyText: "Siap" });
+  assert.deepEqual(
+    extractJsonObject('Berikut hasilnya:\n```json\n{"transcript":"kiko 1","actions":[]}\n```'),
+    { transcript: "kiko 1", actions: [] },
+  );
+  assert.deepEqual(extractJsonObject('Halo! {"ok":true,"n":2} terima kasih'), { ok: true, n: 2 });
+  assert.deepEqual(extractJsonObject("bukan json"), {});
+});
+

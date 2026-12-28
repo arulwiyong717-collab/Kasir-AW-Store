@@ -7,6 +7,101 @@
   const MUTE_KEY = "awstore:ai-tts-muted";
   const ALIAS_STORAGE_KEY = "ai-assistant-aliases";
   const LOG_STORAGE_KEY = "ai-assistant-log";
+  const ROUTER_STORAGE_KEY = "awstore:ai-router-providers";
+  const VOICE_MODE_KEY = "awstore:ai-voice-mode";
+
+  const DEFAULT_PROVIDERS = [
+    {
+      id: "server-aw",
+      name: "Server AW Store (Gemini Flash Lite)",
+      type: "server",
+      enabled: true,
+    },
+  ];
+
+  const ROUTER_PRESETS = [
+    { label: "OpenRouter", type: "openai", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1/chat/completions", model: "openrouter/free" },
+    { label: "Groq", type: "openai", name: "Groq", baseUrl: "https://api.groq.com/openai/v1/chat/completions", model: "llama-3.3-70b-versatile" },
+    { label: "9Router", type: "openai", name: "9Router", baseUrl: "http://localhost:20128/v1/chat/completions", model: "auto" },
+    { label: "Custom", type: "openai", name: "Provider Custom", baseUrl: "", model: "" },
+  ];
+
+  function shouldFailoverStatus(status) {
+    return status === 401 || status === 403 || status === 404 || status === 408 || status === 429 || (status >= 500 && status <= 599);
+  }
+
+  function computeCooldownMs(status) {
+    if (status === 429) return 60000;
+    if (status === 404) return 600000;
+    if (status === 401 || status === 403) return 300000;
+    return 20000;
+  }
+
+  function orderProviders(providers, cooldownMap) {
+    const now = Date.now();
+    const enabled = (Array.isArray(providers) ? providers : []).filter((p) => p && p.enabled);
+    const ready = enabled.filter((p) => !(cooldownMap[p.id] > now));
+    const cooling = enabled
+      .filter((p) => cooldownMap[p.id] > now)
+      .sort((a, b) => (cooldownMap[a.id] || 0) - (cooldownMap[b.id] || 0));
+    return ready.concat(cooling);
+  }
+
+  function extractJsonObj(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return {};
+    try {
+      const d = JSON.parse(s);
+      if (d && typeof d === "object" && !Array.isArray(d)) return d;
+    } catch (e) {}
+    const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced && fenced[1]) {
+      try {
+        const d = JSON.parse(fenced[1].trim());
+        if (d && typeof d === "object" && !Array.isArray(d)) return d;
+      } catch (e) {}
+    }
+    const start = s.indexOf("{");
+    const end = s.lastIndexOf("}");
+    if (start !== -1 && end > start) {
+      try {
+        const d = JSON.parse(s.slice(start, end + 1));
+        if (d && typeof d === "object" && !Array.isArray(d)) return d;
+      } catch (e) {}
+    }
+    return {};
+  }
+
+  function buildCompactClientSysPrompt(ctx) {
+    const mode = ctx && ctx.mode === "bos" ? "bos" : "karyawan";
+    const storeName = (ctx && ctx.storeName) || "AW Store";
+    const products = ((ctx && ctx.products) || [])
+      .slice(0, 150)
+      .map((p) => `${p.id}|${p.name}|${p.price}${mode === "bos" && p.hpp ? `|h:${p.hpp}` : ""}${p.stock !== undefined ? `|s:${p.stock}` : ""}`)
+      .join("\n");
+    const wallets = mode === "bos"
+      ? ((ctx && ctx.wallets) || []).slice(0, 25).map((w) => `${w.id}|${w.name}|t:${w.cash}|d:${w.digital}`).join("\n")
+      : "kas-aw-store|Kas AW Store";
+    const aliases = Object.entries((ctx && ctx.aliases) || {}).slice(0, 80).map(([k, v]) => `${k}=>${v}`).join(", ");
+    const stats = mode === "bos" && ctx && ctx.todayStats
+      ? `Stats: omzet=${ctx.todayStats.omzet || 0}, trx=${ctx.todayStats.salesCount || 0}, tunai=${ctx.todayStats.tunai || 0}, nonTunai=${ctx.todayStats.nonTunai || 0}, keluar=${ctx.todayStats.pengeluaran || 0}, profit=${ctx.todayStats.profit || 0}`
+      : "Mode KARYAWAN: jangan sebut HPP/profit/dompet pribadi.";
+    return `Asisten Kasir ${storeName} (Bahasa Indonesia ramah, singkat, cepat, presisi).
+MODE: ${mode.toUpperCase()} | ${stats}
+PRODUK (id|nama|jual|h:hpp|s:stok):
+${products || "(kosong)"}
+ALIAS: ${aliases || "-"}
+DOMPET (id|nama|t:tunai|d:digital):
+${wallets}
+
+BALAS HANYA JSON valid:
+{"transcript":"...","replyText":"maks 2 kalimat","clarifyQuestion":"","needsOwnerPin":false,"actions":[{"type":"add_to_cart|record_pribadi|add_wallet_tx|adjust_wallet|purchase_stock|create_product|update_product_price|add_note|check_info|delete_tx|learn_alias","summary":"...","items":[{"productId":"","spokenName":"","productName":"","qty":1,"unitCost":0}],"penerima":"","kind":"keluar","pocket":"tunai","walletId":"","walletName":"","amount":0,"category":"","note":"","infoTopic":"","productQuery":"","targetCash":0,"targetDigital":0}]}
+ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh multi-action. "25rb"=25000, "1,5jt"=1500000. Jika MODE=KARYAWAN dan diminta hapus/saldo/stok/harga/profit -> needsOwnerPin:true.`;
+  }
+
+  function hasSpeechRecognition() {
+    return typeof window !== "undefined" && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  }
 
   function injectAssistantStyles() {
     if (document.getElementById(AI_STYLE_ID)) return;
@@ -310,8 +405,9 @@
     useEffect(() => { injectAssistantStyles(); }, []);
 
     const [open, setOpen] = useState(false);
-    const [subTab, setSubTab] = useState("chat"); // chat | log | alias
+    const [subTab, setSubTab] = useState("chat"); // chat | log | alias | router
     const [orbState, setOrbState] = useState("idle"); // idle | listening | thinking | speaking
+    const [thinkingLabel, setThinkingLabel] = useState("Memproses cepat...");
     const [online, setOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
     const [muted, setMuted] = useState(() => loadStoredJson(MUTE_KEY, false));
     const [inputText, setInputText] = useState("");
@@ -320,6 +416,11 @@
     const [errorMsg, setErrorMsg] = useState("");
     const [recording, setRecording] = useState(false);
     const [recordSec, setRecordSec] = useState(0);
+    const [voiceMode, setVoiceMode] = useState(() => {
+      const saved = loadStoredJson(VOICE_MODE_KEY, null);
+      if (saved === "fast" || saved === "hd") return saved;
+      return hasSpeechRecognition() ? "fast" : "hd";
+    });
     const [aliases, setAliases] = useState({});
     const [auditLog, setAuditLog] = useState([]);
     const [undoToast, setUndoToast] = useState(null); // { label, undoId }
@@ -329,10 +430,26 @@
     const [newAliasProdId, setNewAliasProdId] = useState("");
     const [priceUpdates, setPriceUpdates] = useState({}); // draftKey -> { [idx]: bool }
 
+    // 9Router-style Multi-Provider Failover State (stored strictly locally on this device)
+    const [providers, setProviders] = useState(() => {
+      const saved = loadStoredJson(ROUTER_STORAGE_KEY, null);
+      if (Array.isArray(saved) && saved.length > 0) return saved;
+      return DEFAULT_PROVIDERS;
+    });
+    const [cooldowns, setCooldowns] = useState({});
+    const [newProvName, setNewProvName] = useState("OpenRouter");
+    const [newProvUrl, setNewProvUrl] = useState("https://openrouter.ai/api/v1/chat/completions");
+    const [newProvKey, setNewProvKey] = useState("");
+    const [newProvModel, setNewProvModel] = useState("openrouter/free");
+    const [provTestResult, setProvTestResult] = useState({}); // id -> { ok, msg }
+
     const mediaRecRef = useRef(null);
     const mediaChunksRef = useRef([]);
     const mediaStreamRef = useRef(null);
     const recTimerRef = useRef(null);
+    const speechRecRef = useRef(null);
+    const speechTextRef = useRef("");
+    const abortRef = useRef(null);
     const audioElRef = useRef(null);
     const fileInputRef = useRef(null);
     const scrollEndRef = useRef(null);
@@ -447,41 +564,81 @@
       return () => { alive = false; clearInterval(t); };
     }, [online, aliases]);
 
+    const persistProviders = useCallback((next) => {
+      setProviders(next);
+      try { window.localStorage.setItem(ROUTER_STORAGE_KEY, JSON.stringify(next)); } catch (e) {}
+    }, []);
+
     const stopSpeech = useCallback(() => {
       if (audioElRef.current) {
         try { audioElRef.current.pause(); audioElRef.current.src = ""; } catch (e) {}
         audioElRef.current = null;
       }
-      if (orbState === "speaking") setOrbState("idle");
-    }, [orbState]);
+      if (typeof window !== "undefined" && window.speechSynthesis) {
+        try { window.speechSynthesis.cancel(); } catch (e) {}
+      }
+      setOrbState((st) => (st === "speaking" ? "idle" : st));
+    }, []);
+
+    const speakWithBrowserFallback = useCallback((text) => {
+      if (typeof window === "undefined" || !window.speechSynthesis || !text) {
+        setOrbState("idle");
+        return;
+      }
+      try {
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(String(text).slice(0, 260));
+        utter.lang = "id-ID";
+        utter.rate = 1.06;
+        const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+        const idVoice = voices.find((v) => /id[-_]ID/i.test(v.lang)) || voices.find((v) => /^id/i.test(v.lang));
+        if (idVoice) utter.voice = idVoice;
+        utter.onend = () => setOrbState("idle");
+        utter.onerror = () => setOrbState("idle");
+        setOrbState("speaking");
+        window.speechSynthesis.speak(utter);
+      } catch (e) {
+        setOrbState("idle");
+      }
+    }, []);
 
     const speakReply = useCallback(async (text) => {
-      if (muted || !text || !online) return;
+      if (muted || !text) return;
+      const serverCooling = cooldowns["server-aw"] && cooldowns["server-aw"] > Date.now();
+      if (!online || serverCooling) {
+        speakWithBrowserFallback(text);
+        return;
+      }
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 5500);
       try {
         setOrbState("speaking");
         const r = await fetch("/api/assistant/tts", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ text }),
+          signal: ctrl.signal,
         });
+        clearTimeout(timer);
         if (!r.ok) {
-          setOrbState("idle");
+          speakWithBrowserFallback(text);
           return;
         }
         const data = await r.json();
         if (!data || !data.audioBase64) {
-          setOrbState("idle");
+          speakWithBrowserFallback(text);
           return;
         }
         const audio = new Audio(`data:${data.mimeType || "audio/wav"};base64,${data.audioBase64}`);
         audioElRef.current = audio;
         audio.onended = () => setOrbState("idle");
-        audio.onerror = () => setOrbState("idle");
-        await audio.play().catch(() => setOrbState("idle"));
+        audio.onerror = () => speakWithBrowserFallback(text);
+        await audio.play().catch(() => speakWithBrowserFallback(text));
       } catch (e) {
-        setOrbState("idle");
+        clearTimeout(timer);
+        speakWithBrowserFallback(text);
       }
-    }, [muted, online]);
+    }, [muted, online, cooldowns, speakWithBrowserFallback]);
 
     const toggleMute = () => {
       setMuted((prev) => {
@@ -693,7 +850,118 @@
       return { ok: false, message: "Aksi belum didukung." };
     }, [api, aliases, isBos, persistAliases, appendLog, showUndoBanner]);
 
-    // Send command (text / audio / image) to server-side Gemini endpoint
+    // Cancel in-flight assistant request immediately
+    const cancelPendingCommand = useCallback(() => {
+      if (abortRef.current) {
+        try { abortRef.current.abort(); } catch (e) {}
+        abortRef.current = null;
+      }
+      setOrbState("idle");
+      setThinkingLabel("Memproses cepat...");
+    }, []);
+
+    // Call a single provider (Server AW Store or external OpenAI-compatible 9Router/OpenRouter/Groq)
+    const callSingleProvider = async (prov, payload, signal) => {
+      const startedAt = Date.now();
+      if (prov.type === "server") {
+        const resp = await fetch("/api/assistant/command", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: payload.text || "",
+            audioBase64: payload.audioBase64 || undefined,
+            audioMimeType: payload.audioMimeType || undefined,
+            imageBase64: payload.imageBase64 || undefined,
+            imageMimeType: payload.imageMimeType || undefined,
+            history: payload.history,
+            context: payload.ctx,
+          }),
+          signal,
+        });
+        let data = {};
+        try { data = await resp.json(); } catch (e) {}
+        if (!resp.ok) {
+          const err = new Error((data && data.error) || `HTTP ${resp.status}`);
+          err.status = resp.status;
+          throw err;
+        }
+        return {
+          ...data,
+          provider: data.provider || prov.name || "Server Gemini",
+          latencyMs: data.latencyMs || (Date.now() - startedAt),
+        };
+      }
+
+      // External OpenAI-compatible endpoint (OpenRouter, Groq, 9Router, Custom)
+      const base = String(prov.baseUrl || "").trim().replace(/\/+$/, "");
+      if (!base) {
+        const err = new Error("URL endpoint provider belum diisi.");
+        err.status = 400;
+        throw err;
+      }
+      const url = base.endsWith("/chat/completions") ? base : `${base}/chat/completions`;
+      const headers = { "Content-Type": "application/json" };
+      if (prov.apiKey) headers.Authorization = `Bearer ${prov.apiKey}`;
+      if (/openrouter\.ai/i.test(url)) {
+        headers["HTTP-Referer"] = window.location.origin || "https://awstore.local";
+        headers["X-Title"] = "AW Store Kasir";
+      }
+
+      const sysPrompt = buildCompactClientSysPrompt(payload.ctx);
+      const userText = [
+        payload.history && payload.history.length
+          ? "Konteks:\n" + payload.history.map((m) => `${m.role === "user" ? "U" : "A"}: ${m.text}`).join("\n")
+          : "",
+        payload.text ? `Perintah: ${payload.text}` : payload.imageBase64 ? "Baca foto nota/produk ini." : "",
+      ].filter(Boolean).join("\n\n");
+
+      const userContent = payload.imageBase64
+        ? [
+            { type: "text", text: userText || "Baca foto nota/produk ini." },
+            { type: "image_url", image_url: { url: `data:${payload.imageMimeType || "image/jpeg"};base64,${payload.imageBase64}` } },
+          ]
+        : userText;
+
+      const body = {
+        model: String(prov.model || "auto").trim(),
+        messages: [
+          { role: "system", content: sysPrompt },
+          { role: "user", content: userContent },
+        ],
+        temperature: 0.1,
+      };
+      if (!/9router|localhost/i.test(url)) {
+        body.response_format = { type: "json_object" };
+      }
+
+      const resp = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      });
+      let data = {};
+      try { data = await resp.json(); } catch (e) {}
+      if (!resp.ok) {
+        const msg = (data && data.error && (data.error.message || data.error)) || `HTTP ${resp.status}`;
+        const err = new Error(String(msg));
+        err.status = resp.status;
+        throw err;
+      }
+      const rawContent = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content || "";
+      const parsed = extractJsonObj(rawContent);
+      return {
+        transcript: String(parsed.transcript || payload.text || ""),
+        replyText: String(parsed.replyText || rawContent.slice(0, 260) || "Siap, sudah diproses."),
+        clarifyQuestion: String(parsed.clarifyQuestion || ""),
+        needsOwnerPin: Boolean(parsed.needsOwnerPin),
+        actions: Array.isArray(parsed.actions) ? parsed.actions : [],
+        provider: prov.name || prov.model || "Router",
+        latencyMs: Date.now() - startedAt,
+      };
+    };
+
+    // Send command through 9Router-style ordered provider failover chain
     const sendCommand = useCallback(async ({ text, audioBase64, audioMimeType, imageObj }) => {
       if (!online) {
         setErrorMsg("Internet sedang putus. Asisten butuh koneksi sebentar — kasir manual tetap bisa dipakai normal.");
@@ -712,28 +980,82 @@
       setPendingImage(null);
       setOrbState("thinking");
 
+      const ctx = api.getContextSnapshot ? api.getContextSnapshot(aliases, false) : {};
+      const history = messages.slice(-4).map((m) => ({ role: m.role, text: m.text || "" }));
+      const payload = {
+        text: text || "",
+        audioBase64: audioBase64 || undefined,
+        audioMimeType: audioMimeType || undefined,
+        imageBase64: imageObj ? imageObj.base64 : undefined,
+        imageMimeType: imageObj ? imageObj.mimeType : undefined,
+        history,
+        ctx,
+      };
+
+      let chain = orderProviders(providers, cooldowns);
+      if (audioBase64) {
+        // Only server endpoint supports direct raw WebM/Ogg audio transcription
+        const serverOnly = chain.filter((p) => p.type === "server");
+        if (serverOnly.length) chain = serverOnly;
+      }
+      if (!chain.length) {
+        setOrbState("idle");
+        setErrorMsg("Belum ada provider AI aktif. Aktifkan minimal 1 provider di tab Router.");
+        return;
+      }
+
+      const masterCtrl = new AbortController();
+      abortRef.current = masterCtrl;
+      let data = null;
+      let lastErr = null;
+
       try {
-        const ctx = api.getContextSnapshot ? api.getContextSnapshot(aliases, false) : {};
-        const history = messages.slice(-4).map((m) => ({ role: m.role, text: m.text || "" }));
-        const resp = await fetch("/api/assistant/command", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            text: text || "",
-            audioBase64: audioBase64 || undefined,
-            audioMimeType: audioMimeType || undefined,
-            imageBase64: imageObj ? imageObj.base64 : undefined,
-            imageMimeType: imageObj ? imageObj.mimeType : undefined,
-            history,
-            context: ctx,
-          }),
-        });
-        const data = await resp.json();
-        if (!resp.ok) {
-          throw new Error(data && data.error ? data.error : "Gagal menghubungi asisten AI.");
+        for (let idx = 0; idx < chain.length; idx++) {
+          if (masterCtrl.signal.aborted) return;
+          const prov = chain[idx];
+          setThinkingLabel(idx === 0 ? `Memproses (${prov.name.split(" ")[0]})...` : `Pindah otomatis ke ${prov.name}...`);
+
+          const perCtrl = new AbortController();
+          const timeoutMs = audioBase64 || imageObj ? 18000 : 12000;
+          const onMasterAbort = () => perCtrl.abort();
+          masterCtrl.signal.addEventListener("abort", onMasterAbort, { once: true });
+          const timer = setTimeout(() => perCtrl.abort(), timeoutMs);
+
+          try {
+            data = await callSingleProvider(prov, payload, perCtrl.signal);
+            clearTimeout(timer);
+            masterCtrl.signal.removeEventListener("abort", onMasterAbort);
+            if (cooldowns[prov.id]) {
+              setCooldowns((prev) => {
+                const next = { ...prev };
+                delete next[prov.id];
+                return next;
+              });
+            }
+            break;
+          } catch (err) {
+            clearTimeout(timer);
+            masterCtrl.signal.removeEventListener("abort", onMasterAbort);
+            if (masterCtrl.signal.aborted) return;
+            lastErr = err;
+            const status = Number(err && err.status) || 0;
+            const isTimeout = err && err.name === "AbortError";
+            if (status === 404 || status === 429 || shouldFailoverStatus(status) || isTimeout || idx < chain.length - 1) {
+              const cd = isTimeout ? 20000 : computeCooldownMs(status || 503);
+              setCooldowns((prev) => ({ ...prev, [prov.id]: Date.now() + cd }));
+              if (idx < chain.length - 1) continue;
+            }
+          }
         }
 
-        // Update user bubble with cleaned AI transcript
+        if (!data) {
+          throw new Error(
+            (lastErr && lastErr.name === "AbortError")
+              ? "Respons AI terlalu lama (>12 detik). Coba ulangi atau tambah provider cadangan di tab Router."
+              : (lastErr && lastErr.message) || "Gagal menghubungi semua provider AI.",
+          );
+        }
+
         if (data.transcript) {
           setMessages((prev) =>
             prev.map((m) => (m.id === userBubble.id ? { ...m, text: data.transcript } : m)),
@@ -754,7 +1076,7 @@
             drafts.push({
               ...act,
               idx: i,
-              status: "pending", // pending | saved | cancelled | locked
+              status: "pending",
               locked: !isBos && isBossAction(act, ctx.wallets || []),
             });
           }
@@ -773,6 +1095,8 @@
           autoResults,
           drafts,
           transcript: data.transcript || "",
+          metaProvider: data.provider || "",
+          metaLatencyMs: Number(data.latencyMs) || 0,
         };
         setMessages((prev) => [...prev, assistantBubble]);
         setOrbState("idle");
@@ -780,8 +1104,10 @@
       } catch (err) {
         setOrbState("idle");
         setErrorMsg(err && err.message ? err.message : "Terjadi kendala saat memproses.");
+      } finally {
+        if (abortRef.current === masterCtrl) abortRef.current = null;
       }
-    }, [online, api, aliases, messages, executeAction, isBos, speakReply]);
+    }, [online, api, aliases, messages, providers, cooldowns, executeAction, isBos, speakReply]);
 
     // Confirm a single draft card
     const confirmDraft = async (msgId, draftIdx) => {
@@ -867,9 +1193,16 @@
       }
     };
 
-    // Voice Recording (MediaRecorder -> raw audio -> Gemini)
+    // Voice Input: Mode Cepat (live SpeechRecognition id-ID) + Mode Audio HD (MediaRecorder -> Gemini Transcribe)
     const stopRecording = useCallback(() => {
       if (recTimerRef.current) { clearInterval(recTimerRef.current); recTimerRef.current = null; }
+      const srec = speechRecRef.current;
+      if (srec) {
+        try { srec.stop(); } catch (e) {}
+        speechRecRef.current = null;
+        setRecording(false);
+        return;
+      }
       const rec = mediaRecRef.current;
       if (rec && rec.state !== "inactive") {
         try { rec.stop(); } catch (e) {}
@@ -877,17 +1210,83 @@
       setRecording(false);
     }, []);
 
+    const toggleVoiceMode = () => {
+      setVoiceMode((prev) => {
+        const next = prev === "fast" ? "hd" : "fast";
+        try { window.localStorage.setItem(VOICE_MODE_KEY, JSON.stringify(next)); } catch (e) {}
+        return next;
+      });
+    };
+
     const startRecording = async () => {
       if (!online) {
         setErrorMsg("Internet sedang putus — mikrofon AI butuh koneksi.");
         return;
       }
+      stopSpeech();
+      setErrorMsg("");
+
+      // Mode Cepat: live Indonesian SpeechRecognition -> shows words directly in box, ultra-fast & works with ALL routers!
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (voiceMode === "fast" && SpeechRec) {
+        try {
+          const rec = new SpeechRec();
+          rec.lang = "id-ID";
+          rec.interimResults = true;
+          rec.continuous = false;
+          rec.maxAlternatives = 1;
+          speechTextRef.current = "";
+          speechRecRef.current = rec;
+          rec.onresult = (ev) => {
+            let transcript = "";
+            for (let i = 0; i < ev.results.length; i++) {
+              transcript += ev.results[i][0].transcript + " ";
+            }
+            const clean = transcript.trim();
+            speechTextRef.current = clean;
+            setInputText(clean);
+          };
+          rec.onerror = (ev) => {
+            if (ev.error === "not-allowed") {
+              setErrorMsg("Izin mikrofon ditolak di browser ini.");
+            } else if (ev.error === "no-speech") {
+              setErrorMsg("Suara belum terdengar. Coba bicara lebih jelas.");
+            } else {
+              setErrorMsg("Gagal menangkap suara. Coba ganti mode ke HD atau ketik.");
+            }
+            speechRecRef.current = null;
+            setRecording(false);
+            setOrbState("idle");
+            if (recTimerRef.current) { clearInterval(recTimerRef.current); recTimerRef.current = null; }
+          };
+          rec.onend = () => {
+            speechRecRef.current = null;
+            setRecording(false);
+            if (recTimerRef.current) { clearInterval(recTimerRef.current); recTimerRef.current = null; }
+            const finalText = (speechTextRef.current || "").trim();
+            speechTextRef.current = "";
+            if (finalText) {
+              sendCommand({ text: finalText, imageObj: pendingImage || undefined });
+            } else {
+              setOrbState("idle");
+            }
+          };
+          setRecording(true);
+          setRecordSec(0);
+          setOrbState("listening");
+          recTimerRef.current = setInterval(() => setRecordSec((s) => s + 1), 1000);
+          rec.start();
+          return;
+        } catch (e) {
+          // Fallback to HD MediaRecorder below
+        }
+      }
+
+      // Mode Audio HD: MediaRecorder -> server gemini-3.5-transcribe + gemini-3.5-flash-lite
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setErrorMsg("Browser ini belum mendukung rekaman suara. Bisa pakai ketik atau keyboard suara HP.");
         return;
       }
-      stopSpeech();
-      setErrorMsg("");
       try {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
         mediaStreamRef.current = stream;
@@ -1200,21 +1599,23 @@
             ),
 
             // Sub-tabs + Telegram pull pill
-            h("div", { style: { display: "flex", alignItems: "center", gap: 4, padding: "6px 10px", background: "#fff", borderBottom: "1px solid #DCE5E2", flexShrink: 0 } },
-              [["chat", "Obrolan"], ["log", `Riwayat (${auditLog.length})`], ["alias", `Alias (${Object.keys(aliases).length})`]].map(([id, label]) =>
+            h("div", { style: { display: "flex", alignItems: "center", gap: 3, padding: "6px 8px", background: "#fff", borderBottom: "1px solid #DCE5E2", flexShrink: 0, overflowX: "auto" } },
+              [["chat", "Obrolan"], ["router", `Router (${providers.filter((p) => p.enabled).length})`], ["log", `Riwayat`], ["alias", `Alias`]].map(([id, label]) =>
                 h("button", {
                   key: id,
                   type: "button",
                   onClick: () => setSubTab(id),
                   style: {
-                    padding: "6px 10px",
+                    padding: "6px 9px",
                     borderRadius: 8,
                     border: "none",
                     background: subTab === id ? "#E8F3F1" : "transparent",
                     color: subTab === id ? "#1F5E5B" : "#556664",
-                    fontSize: 12,
+                    fontSize: 11.5,
                     fontWeight: subTab === id ? 800 : 600,
                     cursor: "pointer",
+                    whiteSpace: "nowrap",
+                    flexShrink: 0,
                   },
                 }, label),
               ),
@@ -1306,6 +1707,12 @@
                               ),
                             ),
                             (m.drafts || []).map((d) => renderDraftCard(m, d)),
+                            (m.metaProvider || m.metaLatencyMs > 0)
+                              ? h("div", { style: { marginTop: 6, fontSize: 10.5, color: "#64748B", display: "flex", alignItems: "center", gap: 6 } },
+                                  m.metaProvider ? h("span", { style: { background: "#F1F5F4", color: "#1F5E5B", padding: "1px 6px", borderRadius: 99, fontWeight: 700 } }, m.metaProvider) : null,
+                                  m.metaLatencyMs > 0 ? h("span", null, `${(m.metaLatencyMs / 1000).toFixed(1)}d`) : null,
+                                )
+                              : null,
                             (m.drafts || []).filter((d) => d.status === "pending" && !d.locked).length > 1
                               ? h("button", {
                                   type: "button",
@@ -1317,9 +1724,14 @@
                     ),
 
                     orbState === "thinking"
-                      ? h("div", { style: { alignSelf: "flex-start", background: "#fff", border: "1px solid #DCE5E2", borderRadius: 12, padding: "8px 12px", fontSize: 12.5, color: "#4B6361", display: "flex", alignItems: "center", gap: 8 } },
+                      ? h("div", { style: { alignSelf: "flex-start", background: "#fff", border: "1px solid #DCE5E2", borderRadius: 12, padding: "8px 10px", fontSize: 12.5, color: "#4B6361", display: "flex", alignItems: "center", gap: 8 } },
                           h(RobotAvatar, { state: "thinking", size: 22 }),
-                          "Sedang memahami perintah...",
+                          h("span", null, thinkingLabel),
+                          h("button", {
+                            type: "button",
+                            onClick: cancelPendingCommand,
+                            style: { marginLeft: 4, border: "1px solid #FECACA", background: "#FEF2F2", color: "#991B1B", borderRadius: 6, padding: "2px 7px", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                          }, "Batal"),
                         )
                       : null,
                     h("div", { ref: scrollEndRef }),
@@ -1373,6 +1785,25 @@
                       disabled: recording,
                       style: { flex: 1, minWidth: 0, height: 40, padding: "0 11px", borderRadius: 10, border: "1px solid #CBD9D6", fontSize: 13.5, background: recording ? "#F0FDF4" : "#fff", outline: "none" },
                     }),
+                    hasSpeechRecognition()
+                      ? h("button", {
+                          type: "button",
+                          onClick: toggleVoiceMode,
+                          title: voiceMode === "fast" ? "Suara Cepat (live teks id-ID)" : "Suara HD (rekam audio -> Gemini)",
+                          style: {
+                            height: 40,
+                            padding: "0 7px",
+                            borderRadius: 10,
+                            border: "1px solid #CBD9D6",
+                            background: voiceMode === "fast" ? "#E8F3F1" : "#FFFBEB",
+                            color: voiceMode === "fast" ? "#1F5E5B" : "#92400E",
+                            fontSize: 10.5,
+                            fontWeight: 800,
+                            cursor: "pointer",
+                            flexShrink: 0,
+                          },
+                        }, voiceMode === "fast" ? "Cepat" : "HD")
+                      : null,
                     (inputText.trim() || pendingImage) && !recording
                       ? h("button", {
                           type: "button",
@@ -1494,6 +1925,168 @@
                           }, "Hapus"),
                         );
                       }),
+                )
+              : null,
+
+            // === TAB: ROUTER API & FAILOVER (ala 9Router) ===
+            subTab === "router"
+              ? h("div", { className: "aw-ai-scroll", style: { flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 10 } },
+                  h("div", { style: { background: "#E8F3F1", border: "1px solid #BFD7D3", borderRadius: 12, padding: "9px 11px", fontSize: 12, color: "#123D3B", lineHeight: 1.45 } },
+                    h("strong", null, "Auto-Failover ala 9Router: "),
+                    "Asisten mencoba provider dari urutan paling atas. Jika kena limit (429), timeout, atau sedang dibuka di GitHub tanpa server, otomatis langsung pindah ke provider berikutnya.",
+                  ),
+                  providers.map((p, idx) => {
+                    const cooling = cooldowns[p.id] && cooldowns[p.id] > Date.now();
+                    const testInfo = provTestResult[p.id];
+                    return h("div", { key: p.id, style: { background: "#fff", borderRadius: 12, border: `1px solid ${cooling ? "#FCD34D" : "#DCE5E2"}`, padding: "10px 11px", opacity: p.enabled ? 1 : 0.6 } },
+                      h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 } },
+                        h("div", { style: { minWidth: 0, flex: 1 } },
+                          h("div", { style: { fontSize: 13, fontWeight: 800, color: "#123D3B", display: "flex", alignItems: "center", gap: 5 } },
+                            h("span", { style: { fontSize: 10.5, background: "#E8F3F1", color: "#1F5E5B", padding: "1px 5px", borderRadius: 6 } }, `#${idx + 1}`),
+                            h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, p.name),
+                          ),
+                          h("div", { style: { fontSize: 11, color: "#64748B", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+                            p.type === "server" ? "Bawaan AI Studio · Gemini 3.5 Flash Lite (~1.2d)" : `${p.model || "auto"} · ${p.baseUrl || ""}`,
+                          ),
+                        ),
+                        cooling ? h("span", { style: { fontSize: 10, fontWeight: 800, background: "#FEF3C7", color: "#92400E", padding: "2px 6px", borderRadius: 99 } }, "Cooldown") : null,
+                      ),
+                      h("div", { style: { display: "flex", gap: 5, marginTop: 8, flexWrap: "wrap" } },
+                        h("button", {
+                          type: "button",
+                          onClick: () => {
+                            const next = providers.map((x) => (x.id === p.id ? { ...x, enabled: !x.enabled } : x));
+                            persistProviders(next);
+                          },
+                          style: { border: "1px solid #CBD9D6", background: p.enabled ? "#DCFCE7" : "#F3F4F6", color: p.enabled ? "#166534" : "#4B5563", borderRadius: 7, padding: "4px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                        }, p.enabled ? "Aktif" : "Mati"),
+                        h("button", {
+                          type: "button",
+                          onClick: async () => {
+                            setProvTestResult((prev) => ({ ...prev, [p.id]: { ok: null, msg: "Mengetes..." } }));
+                            const ctrl = new AbortController();
+                            const tm = setTimeout(() => ctrl.abort(), 9000);
+                            const t0 = Date.now();
+                            try {
+                              const r = await callSingleProvider(p, {
+                                text: "Balas JSON singkat: ok",
+                                ctx: { storeName: "AW Store", mode: "karyawan", products: [], wallets: [] },
+                                history: [],
+                              }, ctrl.signal);
+                              clearTimeout(tm);
+                              setProvTestResult((prev) => ({ ...prev, [p.id]: { ok: true, msg: `Cepat! ${r.latencyMs || (Date.now() - t0)} ms` } }));
+                            } catch (e) {
+                              clearTimeout(tm);
+                              setProvTestResult((prev) => ({ ...prev, [p.id]: { ok: false, msg: e && e.name === "AbortError" ? "Timeout (>9d)" : (e && e.message) || "Gagal" } }));
+                            }
+                          },
+                          style: { border: "1px solid #1F5E5B", background: "#fff", color: "#1F5E5B", borderRadius: 7, padding: "4px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                        }, "Tes"),
+                        idx > 0
+                          ? h("button", {
+                              type: "button",
+                              onClick: () => {
+                                const next = providers.slice();
+                                const tmp = next[idx - 1]; next[idx - 1] = next[idx]; next[idx] = tmp;
+                                persistProviders(next);
+                              },
+                              "aria-label": "Naikkan prioritas",
+                              style: { border: "1px solid #CBD9D6", background: "#fff", color: "#374151", borderRadius: 7, padding: "4px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                            }, "↑")
+                          : null,
+                        idx < providers.length - 1
+                          ? h("button", {
+                              type: "button",
+                              onClick: () => {
+                                const next = providers.slice();
+                                const tmp = next[idx + 1]; next[idx + 1] = next[idx]; next[idx] = tmp;
+                                persistProviders(next);
+                              },
+                              "aria-label": "Turunkan prioritas",
+                              style: { border: "1px solid #CBD9D6", background: "#fff", color: "#374151", borderRadius: 7, padding: "4px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                            }, "↓")
+                          : null,
+                        p.type !== "server"
+                          ? h("button", {
+                              type: "button",
+                              onClick: () => persistProviders(providers.filter((x) => x.id !== p.id)),
+                              style: { marginLeft: "auto", border: "none", background: "#FEE2E2", color: "#991B1B", borderRadius: 7, padding: "4px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                            }, "Hapus")
+                          : null,
+                      ),
+                      testInfo
+                        ? h("div", { style: { marginTop: 6, fontSize: 11, fontWeight: 700, color: testInfo.ok === true ? "#166534" : testInfo.ok === false ? "#991B1B" : "#4B6361" } }, testInfo.msg)
+                        : null,
+                    );
+                  }),
+                  // Add external provider form
+                  h("div", { style: { background: "#fff", borderRadius: 12, border: "1px solid #DCE5E2", padding: 11 } },
+                    h("div", { style: { fontSize: 12.5, fontWeight: 800, color: "#123D3B", marginBottom: 6 } }, "Tambah Provider / Router Cadangan"),
+                    h("div", { style: { display: "flex", flexWrap: "wrap", gap: 5, marginBottom: 8 } },
+                      ROUTER_PRESETS.map((pr) =>
+                        h("button", {
+                          key: pr.label,
+                          type: "button",
+                          onClick: () => {
+                            setNewProvName(pr.name);
+                            setNewProvUrl(pr.baseUrl);
+                            setNewProvModel(pr.model);
+                          },
+                          style: { padding: "4px 8px", borderRadius: 99, border: "1px solid #CBD9D6", background: newProvName === pr.name ? "#1F5E5B" : "#F5F6F1", color: newProvName === pr.name ? "#fff" : "#1F5E5B", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                        }, pr.label),
+                      ),
+                    ),
+                    h("input", {
+                      value: newProvName,
+                      onChange: (e) => setNewProvName(e.target.value),
+                      placeholder: "Nama provider (mis. OpenRouter / Groq / 9Router)",
+                      style: { width: "100%", boxSizing: "border-box", padding: "7px 9px", borderRadius: 8, border: "1px solid #CBD9D6", fontSize: 12, marginBottom: 6 },
+                    }),
+                    h("input", {
+                      value: newProvUrl,
+                      onChange: (e) => setNewProvUrl(e.target.value),
+                      placeholder: "Endpoint URL (.../v1/chat/completions)",
+                      style: { width: "100%", boxSizing: "border-box", padding: "7px 9px", borderRadius: 8, border: "1px solid #CBD9D6", fontSize: 12, marginBottom: 6 },
+                    }),
+                    h("input", {
+                      value: newProvModel,
+                      onChange: (e) => setNewProvModel(e.target.value),
+                      placeholder: "Model (mis. openrouter/free, llama-3.3-70b-versatile)",
+                      style: { width: "100%", boxSizing: "border-box", padding: "7px 9px", borderRadius: 8, border: "1px solid #CBD9D6", fontSize: 12, marginBottom: 6 },
+                    }),
+                    h("input", {
+                      type: "password",
+                      value: newProvKey,
+                      onChange: (e) => setNewProvKey(e.target.value),
+                      placeholder: "API Key (opsional untuk 9Router lokal)",
+                      style: { width: "100%", boxSizing: "border-box", padding: "7px 9px", borderRadius: 8, border: "1px solid #CBD9D6", fontSize: 12, marginBottom: 8 },
+                    }),
+                    h("button", {
+                      type: "button",
+                      onClick: () => {
+                        if (!newProvName.trim() || !newProvUrl.trim()) {
+                          setErrorMsg("Isi nama dan URL endpoint provider terlebih dahulu.");
+                          return;
+                        }
+                        const item = {
+                          id: `prov_${Date.now()}`,
+                          name: newProvName.trim(),
+                          type: "openai",
+                          baseUrl: newProvUrl.trim(),
+                          model: newProvModel.trim() || "auto",
+                          apiKey: newProvKey.trim(),
+                          enabled: true,
+                        };
+                        persistProviders(providers.concat([item]));
+                        setNewProvKey("");
+                        setErrorMsg("");
+                      },
+                      style: { width: "100%", padding: "8px 12px", borderRadius: 8, border: "none", background: "#1F5E5B", color: "#fff", fontWeight: 700, fontSize: 12.5, cursor: "pointer" },
+                    }, "Tambahkan ke Antrean Failover"),
+                    h("div", { style: { marginTop: 7, fontSize: 10.5, color: "#64748B", lineHeight: 1.4 } },
+                      "Catatan: kunci eksternal disimpan hanya di browser perangkat ini untuk failover/GitHub mandiri. Pakai khusus tablet pribadi toko.",
+                    ),
+                  ),
                 )
               : null,
           )

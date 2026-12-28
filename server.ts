@@ -322,7 +322,10 @@ async function pollTelegramOnce() {
           actions: aiRes.actions,
         });
         const actionList = aiRes.actions
-          .map((a: { summary?: string }, idx: number) => `${idx + 1}. ${a.summary || "Aksi"}`)
+          .map((a, idx: number) => {
+            const summary = a && typeof a === "object" && "summary" in a ? String((a as { summary?: unknown }).summary || "Aksi") : "Aksi";
+            return `${idx + 1}. ${summary}`;
+          })
           .join("\n");
         const msgText = [
           `Pesan: "${aiRes.transcript}"`,
