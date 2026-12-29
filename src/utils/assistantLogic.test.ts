@@ -13,6 +13,9 @@ import {
   computeCooldownMs,
   orderRouterProviders,
   extractJsonObject,
+  allocateBatchHpp,
+  resolveAssistantDateRange,
+  groupPurchasesBySupplier,
   type AssistantProduct,
   type AssistantWallet,
   type RouterProviderConfig,
@@ -80,7 +83,13 @@ test("isBossProtectedAction locks sensitive actions while allowing cashier daily
   assert.equal(isBossProtectedAction("purchase_stock"), true);
   assert.equal(isBossProtectedAction("update_product_price"), true);
   assert.equal(isBossProtectedAction("check_info", { infoTopic: "profit" }), true);
+  assert.equal(isBossProtectedAction("check_info", { infoTopic: "hpp" }), true);
   assert.equal(isBossProtectedAction("check_info", { infoTopic: "wallets" }), true);
+  assert.equal(isBossProtectedAction("check_info", { infoTopic: "purchases" }), true);
+  assert.equal(isBossProtectedAction("check_info", { infoTopic: "expenses" }), true);
+  assert.equal(isBossProtectedAction("check_info", { infoTopic: "utang" }), true);
+  assert.equal(isBossProtectedAction("check_info", { infoTopic: "notes" }), false);
+  assert.equal(isBossProtectedAction("check_info", { infoTopic: "piutang" }), false);
 });
 
 test("evaluatePriceJump detects meaningful purchase cost increases", () => {
@@ -157,4 +166,93 @@ test("extractJsonObject parses plain, markdown-fenced, and wrapped JSON response
   assert.deepEqual(extractJsonObject('Halo! {"ok":true,"n":2} terima kasih'), { ok: true, n: 2 });
   assert.deepEqual(extractJsonObject("bukan json"), {});
 });
+
+test("allocateBatchHpp splits Shopee ongkir/fee proportionally to exact Rupiah total", () => {
+  // Toys Center Group 01 screenshot: 20pcs gantungan kunci (13.500) + 12pcs kalung dora (9.750) = 23.250; Total Shopee = 25.250
+  const toys = allocateBatchHpp(
+    [
+      { name: "Gantungan Kunci Snack Mix", totalPcs: 20, lineSubtotal: 13500 },
+      { name: "Mainan Kalung Dora", totalPcs: 12, lineSubtotal: 9750 },
+    ],
+    25250,
+  );
+  assert.equal(toys.rawSubtotal, 23250);
+  assert.equal(toys.extraFee, 2000);
+  assert.equal(toys.rows[0].allocatedTotal + toys.rows[1].allocatedTotal, 25250);
+  assert.equal(toys.rows[0].hppPerPcs, Math.round(toys.rows[0].allocatedTotal / 20));
+  assert.equal(toys.rows[1].hppPerPcs, Math.round(toys.rows[1].allocatedTotal / 12));
+
+  // Online Shope Terpercaya screenshot: 5 pcs Pulpen Suntikan, raw 11.763, Total Shopee 13.663
+  const pen = allocateBatchHpp(
+    [{ name: "Pulpen Suntikan", totalPcs: 5, lineSubtotal: 11763 }],
+    13663,
+  );
+  assert.equal(pen.extraFee, 1900);
+  assert.equal(pen.rows[0].hppPerPcs, 2733);
+
+  // Without override uses exact raw subtotal
+  const exact = allocateBatchHpp([{ name: "Pensil Warna", totalPcs: 5, lineSubtotal: 8485 }], 0);
+  assert.equal(exact.extraFee, 0);
+  assert.equal(exact.rows[0].hppPerPcs, 1697);
+});
+
+test("resolveAssistantDateRange maps Indonesian presets and custom dates", () => {
+  const today = resolveAssistantDateRange({}, "2026-12-29");
+  assert.equal(today.startStr, "2026-12-29");
+  assert.equal(today.endStr, "2026-12-29");
+  assert.equal(today.label, "Hari Ini");
+
+  const yest = resolveAssistantDateRange({ dateRange: "kemarin" }, "2026-12-29");
+  assert.equal(yest.startStr, "2026-12-28");
+  assert.equal(yest.endStr, "2026-12-28");
+
+  const week = resolveAssistantDateRange({ dateRange: "week" }, "2026-12-29");
+  assert.equal(week.startStr, "2026-12-23");
+  assert.equal(week.endStr, "2026-12-29");
+
+  const month = resolveAssistantDateRange({ dateRange: "bulan_ini" }, "2026-12-29");
+  assert.equal(month.startStr, "2026-12-01");
+  assert.equal(month.endStr, "2026-12-29");
+
+  const custom = resolveAssistantDateRange({ dateStart: "2026-12-20", dateEnd: "2026-12-25" }, "2026-12-29");
+  assert.equal(custom.startStr, "2026-12-20");
+  assert.equal(custom.endStr, "2026-12-25");
+});
+
+test("groupPurchasesBySupplier groups by shop, deduplicates matching kas entry, and filters by query", () => {
+  const hppRows = [
+    { _date: "2026-12-29", produkNama: "Pulpen Suntika", supplierNama: "Shopee - Online Shope Terpercaya", qty: 5, hpp: 2832, totalBiaya: 14159 },
+    { _date: "2026-12-29", produkNama: "Pensil Warna", supplierNama: "Shopee - Stationix.1524", qty: 5, hpp: 2046, totalBiaya: 10231 },
+    { _date: "2026-12-29", produkNama: "Gantungan Kunci", supplierNama: "Shopee - Toys Center", qty: 20, hpp: 708, totalBiaya: 14159 },
+    { _date: "2026-12-29", produkNama: "Mainan Kalung", supplierNama: "Shopee - Toys Center", qty: 12, hpp: 853, totalBiaya: 10231 },
+  ];
+  const kasRows = [
+    // Matching auto-recorded kas entry for same day total (48780) -> MUST be skipped to avoid double-counting!
+    { _date: "2026-12-29", type: "keluar", kategori: "Belanja Produk (Stok)", supplier: "Shopee", jumlah: 48780, keterangan: "Belanja nota AI (Shopee)" },
+    // Operational expense -> MUST NOT appear in purchases
+    { _date: "2026-12-29", type: "keluar", kategori: "Operasional", supplier: "PLN", jumlah: 100000, keterangan: "Token Listrik" },
+  ];
+
+  const all = groupPurchasesBySupplier(hppRows, kasRows);
+  assert.equal(all.supplierCount, 3);
+  assert.equal(all.totalPcs, 42);
+  assert.equal(all.totalAmount, 48780);
+  assert.equal(all.groups[0].supplierName, "Shopee - Toys Center");
+  assert.equal(all.groups[0].totalAmount, 24390);
+
+  const filtered = groupPurchasesBySupplier(hppRows, kasRows, "stationix");
+  assert.equal(filtered.supplierCount, 1);
+  assert.equal(filtered.totalAmount, 10231);
+
+  // Unmatched manual kas stock purchase (no riwayat-hpp on that day) IS included
+  const manualOnly = groupPurchasesBySupplier(
+    [],
+    [{ _date: "2026-12-28", type: "keluar", kategori: "Belanja Produk (Stok)", supplier: "Toko Grosir Jaya", jumlah: 250000, keterangan: "Kulakan snack" }],
+  );
+  assert.equal(manualOnly.supplierCount, 1);
+  assert.equal(manualOnly.totalAmount, 250000);
+  assert.equal(manualOnly.groups[0].items[0].isKasOnly, true);
+});
+
+
 

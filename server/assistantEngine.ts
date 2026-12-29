@@ -7,6 +7,9 @@ export const ai = new GoogleGenAI({
     headers: {
       "User-Agent": "aistudio-build",
     },
+    retryOptions: {
+      attempts: 1,
+    },
   },
 });
 
@@ -17,6 +20,9 @@ export const audioAi = new GoogleGenAI({
   httpOptions: {
     headers: {
       "User-Agent": "aistudio-build",
+    },
+    retryOptions: {
+      attempts: 1,
     },
   },
 });
@@ -55,12 +61,18 @@ export interface AssistantRequestContext {
   recentPribadi?: Array<{ penerima: string; items: string }>;
 }
 
+export interface AssistantImageInput {
+  base64: string;
+  mimeType: string;
+}
+
 export interface AssistantCommandInput {
   text?: string;
   audioBase64?: string;
   audioMimeType?: string;
   imageBase64?: string;
   imageMimeType?: string;
+  images?: AssistantImageInput[];
   history?: Array<{ role: "user" | "assistant"; text: string }>;
   context: AssistantRequestContext;
 }
@@ -132,6 +144,7 @@ const ACTION_SCHEMA = {
             type: "string",
             enum: [
               "price",
+              "hpp",
               "stock",
               "sales_today",
               "profit",
@@ -139,8 +152,21 @@ const ACTION_SCHEMA = {
               "low_stock",
               "pribadi_today",
               "daily_recap",
+              "purchases",
+              "expenses",
+              "transactions",
+              "piutang",
+              "utang",
+              "notes",
             ],
           },
+          dateRange: {
+            type: "string",
+            enum: ["today", "yesterday", "week", "month"],
+          },
+          dateStart: { type: "string" },
+          dateEnd: { type: "string" },
+          supplierQuery: { type: "string" },
           productQuery: { type: "string" },
           targetDescription: { type: "string" },
           items: {
@@ -151,8 +177,11 @@ const ACTION_SCHEMA = {
                 productId: { type: "string" },
                 spokenName: { type: "string" },
                 productName: { type: "string" },
+                shopName: { type: "string" },
                 qty: { type: "number" },
+                isiPcs: { type: "number" },
                 unitCost: { type: "number" },
+                lineSubtotal: { type: "number" },
                 suggestedPrice: { type: "number" },
               },
               required: ["spokenName", "qty"],
@@ -232,19 +261,37 @@ Tipe action yang tersedia:
 - record_pribadi: ambil pribadi ("Putri ambil es krim 1") -> penerima, items[...]
 - add_wallet_tx: masuk/keluar/transfer uang -> kind, pocket(tunai/saldo), walletId, walletName, toWalletId, amount, category, note (default operasional: kas-aw-store)
 - adjust_wallet: sesuaikan saldo nyata -> walletId, walletName, targetCash, targetDigital, cashBreakdown, digitalBreakdown
-- purchase_stock: nota/belanja stok -> supplierName, totalCost, items[{productId,spokenName,productName,qty,unitCost}]
-- create_product: produk baru -> productName, price, hpp, stock, category
+- purchase_stock: nota/screenshot Shopee atau belanja stok -> supplierName (mis. "Shopee" atau nama toko), totalCost (TOTAL PESANAN / "Total X produk" yang dibayar termasuk ongkir/biaya layanan), items[{productId,spokenName,productName,shopName,qty,isiPcs,unitCost,lineSubtotal,suggestedPrice}]. shopName = nama toko spesifik per barang jika terlihat di screenshot Shopee (mis. "Shopee - Toys Center Group 01", "Shopee - Stationix.1524"). isiPcs = isi dalam 1 pack bila tertulis di judul (contoh "20pcs gantungan kunci" -> qty:1, isiPcs:20; "12pcs kalung" -> qty:1, isiPcs:12; satuan biasa -> isiPcs:1). lineSubtotal = total harga baris sebelum ongkir.
+- create_product: 1 produk baru tunggal (bukan dari nota multi-item) -> productName, price, hpp, stock, category
 - update_product_price: ubah harga -> productId, productName, price, hpp
 - add_note: catatan biasa -> area, note
-- check_info: tanya harga/stok/omzet/rekap/dompet -> infoTopic(price|stock|sales_today|profit|wallets|low_stock|pribadi_today|daily_recap), productQuery
+- check_info: tanya info toko! PILIH infoTopic yang PALING TEPAT (JANGAN lempar semua ke daily_recap!):
+  • "purchases": pembelian barang / belanja stok / kulakan / "ada belanja hari ini?" / "belanja di mana saja tokonya?" / "belanja di Shopee berapa?" -> opsional supplierQuery (mis. "Shopee"), dateRange(today|yesterday|week|month), dateStart/dateEnd(YYYY-MM-DD).
+  • "expenses": pengeluaran / uang keluar / biaya operasional (listrik, bensin, makan, dll) -> opsional dateRange, supplierQuery/targetDescription.
+  • "transactions": daftar transaksi penjualan / "tadi apa saja yang laku?" / "barang terlaris" -> opsional dateRange.
+  • "sales_today": ringkasan omzet penjualan -> opsional dateRange.
+  • "profit": estimasi laba kotor -> opsional dateRange.
+  • "wallets": saldo dompet (isi walletId+walletName jika tanya SATU dompet seperti "BM" -> "Tf Bi Em 15jt"; kosongkan jika semua dompet).
+  • "low_stock": barang yang stoknya habis/menipis.
+  • "pribadi_today": pengambilan pribadi / dipakai keluarga -> opsional dateRange.
+  • "piutang": kasbon / piutang pelanggan yang belum lunas -> opsional targetDescription (nama pelanggan).
+  • "utang": utang usaha, cicilan, atau utang konsinyasi/titipan ke supplier.
+  • "notes": catatan toko / pengingat / PR yang belum selesai.
+  • "price" | "hpp" | "stock": cek harga/modal/stok produk -> productId, productName, productQuery (NAMA produk, JANGAN ID acak!).
+  • "daily_recap": HANYA jika user minta rekap/laporan keseluruhan toko.
 - delete_tx: hapus transaksi -> targetDescription
 - learn_alias: "kalau saya bilang X maksudnya Y" -> spokenAlias, productId, productName
 
 ATURAN:
 - 1 kalimat boleh berisi BANYAK action.
 - Rupiah santai: "25rb"=25000, "1,5jt"=1500000, "2 juta seratus"=2100000.
+- NOTA/SCREENSHOT SHOPEE: JANGAN buat banyak kartu create_product kosong! Masukkan SEMUA barang ke 1 kartu purchase_stock per pesanan (atau 1 kartu gabungan) — aplikasi otomatis menandai mana yang "Produk Baru" vs "Stok +" dan menghitung HPP/pcs secara proporsional dari totalCost. Rapikan nama produk (singkat & jelas, mis. "Cod Pensil Warna Rainbow..." -> "Pensil Warna Rainbow"). Isi shopName di setiap item bila nama toko Shopee terlihat. Jika 1 barang sama beda warna (mis. Pulpen Suntikan BIRU x2, MERAH x1, KUNING x1, HIJAU x1), gabungkan jadi 1 baris (qty:5, isiPcs:1, lineSubtotal:11763) agar tabel rapi! Set suggestedPrice:0 agar user isi harga jual per pcs sendiri. Abaikan barang di pinggir bawah yang harganya terpotong/tertutup.
+- INGATAN DRAFT: Jika user meminta revisi, ganti nama, ubah qty/isi pcs, atau ubah total dari foto/draft sebelumnya yang sudah ada di [Draft: ...] pada Konteks, JANGAN minta kirim ulang foto! Langsung keluarkan draft purchase_stock / create_product yang sudah diperbarui.
+- Selalu pahami kata rujukan ("itu", "tadi", "yang tadi", "barang itu", "bener ngga", "berapa harganya", "modalnya berapa") dari pesan atau [Draft: ...] terakhir di Konteks.
+- Untuk action yang masih berupa draft (record_pribadi, add_wallet_tx, adjust_wallet, purchase_stock, create_product, update_product_price, add_note), JANGAN bilang "sudah dicatat/tersimpan" — bilang "Siap, ini draft tabelnya — bisa diedit langsung lalu klik Simpan."
+- Foto nota belanja barang (banyak item) -> purchase_stock. Foto cek, bilyet giro, bukti transfer, atau nota pengeluaran -> baca nominal, tanggal, dan penerima lalu buat draft add_wallet_tx (kind:"keluar" jika pengeluaran, pocket:"saldo" untuk cek/giro/transfer atau "tunai" untuk struk cash). Jika nominal kurang terbaca, tetap buat replyText sopan yang menyebut hasil bacaan sementara dan tanya konfirmasi.
 - Cocokkan salah ucap/typo suara ke PRODUK/ALIAS terdekat ("sokomal" -> produk paling mirip).
-- Jika MODE=KARYAWAN dan user minta delete_tx / adjust_wallet / purchase_stock / create_product / update_product_price / profit / wallets / dompet selain kas-aw-store -> set needsOwnerPin:true.`;
+- Jika MODE=KARYAWAN dan user minta delete_tx / adjust_wallet / purchase_stock / create_product / update_product_price / hpp / profit / purchases / expenses / utang / wallets / dompet selain kas-aw-store -> set needsOwnerPin:true.`;
 }
 
 function normalizeParsedResult(
@@ -282,8 +329,8 @@ async function transcribeAudioFast(audioBase64: string, audioMimeType: string, c
         },
       ],
       store: false,
-    }),
-    9000,
+    }, { retries: { strategy: "none" }, timeout_ms: 9000 }),
+    9500,
     "transkripsi suara",
   );
   return (interaction.output_text || "").trim();
@@ -293,8 +340,7 @@ async function transcribeAudioFast(audioBase64: string, audioMimeType: string, c
 async function runEnvFallbackProvider(
   promptText: string,
   sysPrompt: string,
-  imageBase64?: string,
-  imageMimeType?: string,
+  images: AssistantImageInput[] = [],
 ): Promise<{ parsed: Record<string, unknown>; provider: string } | null> {
   const candidates: Array<{ name: string; url: string; key: string; model: string }> = [];
   if (process.env.CUSTOM_AI_BASE_URL && process.env.CUSTOM_AI_API_KEY) {
@@ -314,7 +360,7 @@ async function runEnvFallbackProvider(
       model: process.env.OPENROUTER_MODEL || "openrouter/free",
     });
   }
-  if (process.env.GROQ_API_KEY && !imageBase64) {
+  if (process.env.GROQ_API_KEY && images.length === 0) {
     candidates.push({
       name: "Groq",
       url: "https://api.groq.com/openai/v1/chat/completions",
@@ -325,12 +371,15 @@ async function runEnvFallbackProvider(
 
   for (const c of candidates) {
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 11000);
+    const timer = setTimeout(() => ctrl.abort(), 14000);
     try {
-      const userContent: unknown = imageBase64
+      const userContent: unknown = images.length > 0
         ? [
             { type: "text", text: promptText },
-            { type: "image_url", image_url: { url: `data:${imageMimeType || "image/jpeg"};base64,${imageBase64}` } },
+            ...images.map((im) => ({
+              type: "image_url",
+              image_url: { url: `data:${im.mimeType || "image/jpeg"};base64,${im.base64}` },
+            })),
           ]
         : promptText;
       const resp = await fetch(c.url, {
@@ -368,6 +417,14 @@ async function runEnvFallbackProvider(
   return null;
 }
 
+function isTransientAiError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err || "");
+  if (/RESOURCE_EXHAUSTED|429|PERMISSION_DENIED|403|API_KEY_INVALID|NOT_FOUND|404/i.test(raw)) {
+    return false;
+  }
+  return /500|502|503|504|UNAVAILABLE|INTERNAL|overloaded|ECONNRESET|ETIMEDOUT|fetch failed|network|socket|empty/i.test(raw);
+}
+
 function translateGeminiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err || "Unknown error");
   if (/Timeout/i.test(raw)) {
@@ -386,6 +443,24 @@ function translateGeminiError(err: unknown): { status: number; message: string }
     return {
       status: 429,
       message: "Kuota AI sedang penuh sementara. Sistem otomatis bisa berpindah ke provider cadangan di tab Router.",
+    };
+  }
+  if (/503|UNAVAILABLE|overloaded|500|INTERNAL/i.test(raw)) {
+    return {
+      status: 503,
+      message: "Server AI sedang padat sebentar. Coba kirim ulang sekali lagi ya.",
+    };
+  }
+  if (/413|too large|payload/i.test(raw)) {
+    return {
+      status: 413,
+      message: "Ukuran foto terlalu besar. Coba kirim 1 foto dulu atau kompres dari galeri.",
+    };
+  }
+  if (/INVALID_ARGUMENT|400|image|mime/i.test(raw)) {
+    return {
+      status: 400,
+      message: "Foto belum bisa dibaca oleh AI. Coba foto ulang yang lebih terang atau kirim format JPG/PNG.",
     };
   }
   if (/NOT_FOUND|404/i.test(raw)) {
@@ -418,8 +493,19 @@ export async function runAssistantCommand(input: AssistantCommandInput): Promise
     useRawAudioFallback = true;
   }
 
+  const images: AssistantImageInput[] = [];
+  if (Array.isArray(input.images) && input.images.length > 0) {
+    for (const im of input.images.slice(0, 4)) {
+      if (im && im.base64) {
+        images.push({ base64: im.base64, mimeType: im.mimeType || "image/jpeg" });
+      }
+    }
+  } else if (input.imageBase64 && input.imageMimeType) {
+    images.push({ base64: input.imageBase64, mimeType: input.imageMimeType });
+  }
+
   const combinedText = [textFromVoice, input.text?.trim() || ""].filter(Boolean).join(" ").trim();
-  if (input.audioBase64 && !useRawAudioFallback && !combinedText && !input.imageBase64) {
+  if (input.audioBase64 && !useRawAudioFallback && !combinedText && images.length === 0) {
     return {
       transcript: "",
       replyText: "Suaranya belum terdengar jelas. Coba tekan mic dan bicara lebih dekat ya.",
@@ -440,12 +526,12 @@ export async function runAssistantCommand(input: AssistantCommandInput): Promise
   if (histText) promptPieces.push(`Konteks:\n${histText}`);
   if (combinedText) {
     promptPieces.push(`Perintah: ${combinedText}`);
-  } else if (input.audioBase64 && input.imageBase64) {
-    promptPieces.push("Dengarkan suara dan analisa foto terlampir.");
+  } else if (input.audioBase64 && images.length > 0) {
+    promptPieces.push("Dengarkan suara dan analisa semua foto terlampir.");
   } else if (input.audioBase64) {
     promptPieces.push("Dengarkan suara dan ekstrak aksi kasir.");
-  } else if (input.imageBase64) {
-    promptPieces.push("Baca foto nota belanja atau produk ini.");
+  } else if (images.length > 0) {
+    promptPieces.push(images.length > 1 ? `Baca ${images.length} foto nota belanja atau produk ini.` : "Baca foto nota belanja atau produk ini.");
   }
   const promptText = promptPieces.join("\n\n");
 
@@ -461,51 +547,73 @@ export async function runAssistantCommand(input: AssistantCommandInput): Promise
         data: input.audioBase64,
       });
     }
-    if (input.imageBase64 && input.imageMimeType) {
+    for (const im of images) {
       parts.push({
         type: "image",
-        mime_type: input.imageMimeType,
-        data: input.imageBase64,
+        mime_type: im.mimeType,
+        data: im.base64,
       });
     }
     parts.push({ type: "text", text: promptText });
 
-    try {
+    const callPrimary = async (useMinimalThinking: boolean) => {
+      const payload: Record<string, unknown> = {
+        model: "gemini-3.5-flash-lite",
+        input: parts as never,
+        system_instruction: sysPrompt,
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: ACTION_SCHEMA as never,
+        },
+        store: false,
+      };
+      if (useMinimalThinking) {
+        payload.generation_config = { thinking_level: "minimal" };
+      }
+      const timeoutMs = images.length > 0 || useRawAudioFallback ? 20000 : 14000;
       const interaction = await withTimeout(
-        ai.interactions.create({
-          model: "gemini-3.5-flash-lite",
-          input: parts as never,
-          system_instruction: sysPrompt,
-          generation_config: {
-            thinking_level: "minimal",
-          },
-          response_format: {
-            type: "text",
-            mime_type: "application/json",
-            schema: ACTION_SCHEMA as never,
-          },
-          store: false,
-        }),
-        input.imageBase64 || useRawAudioFallback ? 15000 : 10000,
+        ai.interactions.create(payload as never, { retries: { strategy: "none" }, timeout_ms: timeoutMs - 1000 }),
+        timeoutMs,
         "Gemini Flash Lite",
       );
+      const rawOut = (interaction.output_text || "").trim();
+      if (!rawOut) throw new Error("empty response");
+      return extractJsonObject(rawOut);
+    };
 
-      const parsed = extractJsonObject(interaction.output_text || "{}");
+    try {
+      const parsed = await callPrimary(true);
       return normalizeParsedResult(parsed, combinedText, "Gemini Flash Lite", startedAt);
     } catch (err) {
       lastErr = err;
+      const rawErr = err instanceof Error ? err.message : String(err || "");
+      console.error("[assistant] primary attempt 1 failed:", rawErr.slice(0, 300));
+      if (isTransientAiError(err)) {
+        await new Promise((r) => setTimeout(r, 450));
+        try {
+          const parsed = await callPrimary(true);
+          return normalizeParsedResult(parsed, combinedText, "Gemini Flash Lite", startedAt);
+        } catch (err2) {
+          lastErr = err2;
+          console.error("[assistant] primary attempt 2 failed:", (err2 instanceof Error ? err2.message : String(err2 || "")).slice(0, 300));
+        }
+      } else if (/INVALID_ARGUMENT|thinking/i.test(rawErr)) {
+        try {
+          const parsed = await callPrimary(false);
+          return normalizeParsedResult(parsed, combinedText, "Gemini Flash Lite", startedAt);
+        } catch (err2) {
+          lastErr = err2;
+          console.error("[assistant] primary fallback-no-thinking failed:", (err2 instanceof Error ? err2.message : String(err2 || "")).slice(0, 300));
+        }
+      }
     }
   } else {
     lastErr = new Error("API key AI belum tersedia di server (Settings > Secrets).");
   }
 
   // Step 3: Automatic server-side failover to env-configured router (9Router / OpenRouter / Groq)
-  const fallback = await runEnvFallbackProvider(
-    promptText,
-    sysPrompt,
-    input.imageBase64,
-    input.imageMimeType,
-  );
+  const fallback = await runEnvFallbackProvider(promptText, sysPrompt, images);
   if (fallback) {
     return normalizeParsedResult(fallback.parsed, combinedText, fallback.provider, startedAt);
   }
@@ -514,11 +622,32 @@ export async function runAssistantCommand(input: AssistantCommandInput): Promise
   throw Object.assign(new Error(mapped.message), { httpStatus: mapped.status });
 }
 
+// Fast-fail cooldown cache so Free Tier 429 doesn't stall every reply for 32 seconds
+let ttsCooldownUntil = 0;
+
+function cleanTextForSpeech(raw: string): string {
+  return String(raw || "")
+    .replace(/[*_`#>]+/g, "")
+    .replace(/\s*[•·]\s*/g, ", ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 220);
+}
+
 export async function synthesizeIndonesianSpeech(text: string): Promise<{ audioBase64: string; mimeType: string }> {
   if (!process.env.GEMINI_API_KEY) {
     throw Object.assign(new Error("API key AI belum tersedia di server."), { httpStatus: 503 });
   }
-  const cleanText = String(text || "").trim().slice(0, 320);
+  const now = Date.now();
+  if (ttsCooldownUntil > now) {
+    const retryAfterSec = Math.max(30, Math.round((ttsCooldownUntil - now) / 1000));
+    throw Object.assign(new Error("Kuota suara natural harian sedang penuh."), {
+      httpStatus: 429,
+      quotaExhausted: true,
+      retryAfterSec,
+    });
+  }
+  const cleanText = cleanTextForSpeech(text);
   if (!cleanText) {
     throw Object.assign(new Error("Teks suara kosong."), { httpStatus: 400 });
   }
@@ -548,8 +677,8 @@ export async function synthesizeIndonesianSpeech(text: string): Promise<{ audioB
           ],
         } as never,
         store: false,
-      }),
-      8000,
+      }, { retries: { strategy: "none" }, timeout_ms: 9000 }),
+      10000,
       "TTS suara",
     );
     const audio = interaction.output_audio;
@@ -561,6 +690,16 @@ export async function synthesizeIndonesianSpeech(text: string): Promise<{ audioB
       mimeType: audio.mime_type || "audio/wav",
     };
   } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err || "");
+    if (/RESOURCE_EXHAUSTED|429|Rate limit/i.test(raw)) {
+      // Cache cooldown for 30 minutes so subsequent requests fail in 0ms
+      ttsCooldownUntil = Date.now() + 30 * 60 * 1000;
+      throw Object.assign(new Error("Kuota suara natural harian sedang penuh."), {
+        httpStatus: 429,
+        quotaExhausted: true,
+        retryAfterSec: 1800,
+      });
+    }
     const mapped = translateGeminiError(err);
     throw Object.assign(new Error(mapped.message), { httpStatus: mapped.status });
   }

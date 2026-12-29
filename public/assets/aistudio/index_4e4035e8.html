@@ -3923,6 +3923,96 @@ async function fetchKasForRange(startStr, endStr) {
   return all;
 }
 
+// Ambil semua riwayat pembelian stok / HPP dalam rentang tanggal.
+async function fetchHppForRange(startStr, endStr) {
+  const dates = dateRangeList(startStr, endStr);
+  let all = [];
+  if (dates.length > 1) {
+    const grp = await fetchGroupRange("riwayat-hpp", dates[0], dates[dates.length - 1]);
+    if (grp) { dates.forEach((d) => { if (grp[d]) all = all.concat(grp[d].map((r) => ({ ...r, _date: d }))); }); return all; }
+  }
+  for (const d of dates) {
+    try { const res = await window.storage.get(`riwayat-hpp:${d}`, true); if (res) all = all.concat(JSON.parse(res.value).map((r) => ({ ...r, _date: d }))); }
+    catch (e) {}
+  }
+  return all;
+}
+
+function awResolveDateRange(action, todayIso) {
+  const isIso = (s) => typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s.trim());
+  const addDays = (iso, delta) => {
+    const [y, m, d] = iso.split("-").map(Number);
+    const dt = new Date(y, (m || 1) - 1, d || 1);
+    dt.setDate(dt.getDate() + delta);
+    return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  };
+  const base = isIso(todayIso) ? todayIso.trim() : todayStr();
+  const rawStart = isIso(action && action.dateStart) ? action.dateStart.trim() : "";
+  const rawEnd = isIso(action && action.dateEnd) ? action.dateEnd.trim() : "";
+  if (rawStart) {
+    const end = rawEnd && rawEnd >= rawStart ? rawEnd : rawStart;
+    return { preset: "custom", startStr: rawStart, endStr: end, label: rawStart === end ? rawStart : `${rawStart} s/d ${end}` };
+  }
+  const p = String((action && action.dateRange) || "").toLowerCase().trim();
+  if (p === "yesterday" || p === "kemarin") { const y = addDays(base, -1); return { preset: "yesterday", startStr: y, endStr: y, label: "Kemarin" }; }
+  if (p === "week" || p === "minggu" || p === "minggu_ini" || p === "7d") { return { preset: "week", startStr: addDays(base, -6), endStr: base, label: "7 Hari Terakhir" }; }
+  if (p === "month" || p === "bulan" || p === "bulan_ini" || p === "30d") { return { preset: "month", startStr: `${base.slice(0, 7)}-01`, endStr: base, label: "Bulan Ini" }; }
+  return { preset: "today", startStr: base, endStr: base, label: "Hari Ini" };
+}
+
+function awGroupPurchases(hppRecords, kasEntries, supplierFilter) {
+  const norm = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
+  const fNorm = norm(supplierFilter);
+  const bySup = new Map();
+  const hppByDate = new Map();
+  const ensure = (raw) => {
+    const label = String(raw || "").trim() || "Toko tidak tercatat";
+    const key = norm(label) || "__unknown__";
+    if (!bySup.has(key)) bySup.set(key, { supplierKey: key, supplierName: label, totalAmount: 0, totalPcs: 0, items: [] });
+    return bySup.get(key);
+  };
+  (Array.isArray(hppRecords) ? hppRecords : []).forEach((r) => {
+    if (!r) return;
+    const qty = Math.max(0, Math.round(Number(r.qty) || 0));
+    const total = Math.max(0, Math.round(Number(r.totalBiaya) || (Number(r.hpp) || 0) * qty));
+    const hpp = Math.max(0, Math.round(Number(r.hpp) || (qty > 0 ? total / qty : 0)));
+    const supName = String(r.supplierNama || "").trim() || "Toko tidak tercatat";
+    const dateKey = String(r._date || (r.waktu ? String(r.waktu).slice(0, 10) : "")).trim();
+    if (dateKey) hppByDate.set(dateKey, (hppByDate.get(dateKey) || 0) + total);
+    if (fNorm && !norm(supName).includes(fNorm) && !norm(r.produkNama || "").includes(fNorm)) return;
+    const g = ensure(supName);
+    g.totalAmount += total;
+    g.totalPcs += qty;
+    g.items.push({ name: String(r.produkNama || "Barang").trim(), qty, hpp, total, date: dateKey });
+  });
+  (Array.isArray(kasEntries) ? kasEntries : []).forEach((k) => {
+    if (!k || k.type !== "keluar") return;
+    const kat = String(k.kategori || "").toLowerCase();
+    if (!(kat.includes("belanja") && (kat.includes("produk") || kat.includes("stok") || kat.includes("kulakan")))) return;
+    const amount = Math.max(0, Math.round(Number(k.jumlah) || 0));
+    if (amount <= 0) return;
+    const dateKey = String(k._date || (k.time ? String(k.time).slice(0, 10) : "")).trim();
+    const hppDay = dateKey ? (hppByDate.get(dateKey) || 0) : 0;
+    if (hppDay > 0 && Math.abs(hppDay - amount) <= 50) return;
+    const supName = String(k.supplier || "").trim() || "Toko tidak tercatat";
+    if (fNorm && !norm(supName).includes(fNorm) && !norm(k.keterangan || "").includes(fNorm)) return;
+    const supKey = norm(supName) || "__unknown__";
+    const ex = bySup.get(supKey);
+    if (ex && Math.abs(ex.totalAmount - amount) <= 50) return;
+    const g = ensure(supName);
+    g.totalAmount += amount;
+    g.items.push({ name: String(k.keterangan || "Belanja stok (catatan kas)").trim(), qty: 1, hpp: amount, total: amount, date: dateKey, isKasOnly: true });
+  });
+  const groups = Array.from(bySup.values()).sort((a, b) => b.totalAmount - a.totalAmount);
+  return {
+    totalAmount: groups.reduce((s, g) => s + g.totalAmount, 0),
+    totalPcs: groups.reduce((s, g) => s + g.totalPcs, 0),
+    totalItems: groups.reduce((s, g) => s + g.items.length, 0),
+    supplierCount: groups.length,
+    groups,
+  };
+}
+
 // Ambil riwayat penjualan & retur barang titipan/konsinyasi dalam rentang tanggal — dipakai
 // panel "Riwayat Titipan" di tab Stok (Sub-langkah pelengkap: sebelumnya data ini SUDAH dicatat
 // tiap ada penjualan/retur, tapi belum ada tempat buat lihatnya di UI — cuma "terkubur" di Firebase).
@@ -14785,6 +14875,9 @@ function KasirAWStore() {
       const gone = existing.find((e) => e.id === kasEntryId);
       await window.storage.set(key, JSON.stringify(existing.filter((e) => e.id !== kasEntryId)));
       if (gone && gone.sumber && !gone.noDompet) await updateDompet(negasi(dampakKas(gone)));
+      if (gone) await dkRemoveMirroredKasTx({ ...gone, _date: dateStr });
+      else await dkRemoveMirroredKasTx({ id: kasEntryId, _date: dateStr });
+      try { window.dispatchEvent(new Event("cfo-kas-rev")); } catch (e) {}
       loadKas();
     } catch (e) {}
   };
@@ -18393,29 +18486,99 @@ function KasirAWStore() {
             todayStats: { salesCount: sales.length, omzet, tunai, nonTunai: omzet - tunai, pengeluaran: 0, profit: allowBoss ? profit : undefined },
           };
         },
-        answerInfoQuery: (action, isBos) => {
+        answerInfoQuery: async (action, isBos, aliasMap) => {
           const topic = action && action.infoTopic;
-          const sales = (todayTx || []).filter((t) => t && t._kind !== "pribadi");
-          const pribadi = (todayTx || []).filter((t) => t && t._kind === "pribadi");
+          if (topic === "profit" || topic === "wallets" || topic === "daily_recap" || topic === "hpp" || topic === "purchases" || topic === "expenses" || topic === "utang") {
+            if (!isBos) return "Info modal/HPP, belanja stok, pengeluaran, utang, profit, saldo dompet pribadi, dan rekap penuh hanya bisa dilihat di Mode Bos (masukkan PIN dulu).";
+          }
+          const range = awResolveDateRange(action, todayStr());
+          const isToday = range.preset === "today";
+          const sales = isToday ? (todayTx || []).filter((t) => t && t._kind !== "pribadi") : await fetchSalesForRange(range.startStr, range.endStr);
+          const pribadi = isToday ? (todayTx || []).filter((t) => t && t._kind === "pribadi") : await fetchPribadiForRange(range.startStr, range.endStr);
           const omzet = sales.reduce((s, t) => s + (Number(t.total) || 0), 0);
           const tunai = sales.filter((t) => (t.metodeBayar || "tunai") === "tunai").reduce((s, t) => s + (Number(t.total) || 0), 0);
-          if (topic === "profit" || topic === "wallets" || topic === "daily_recap") {
-            if (!isBos) return "Info profit, saldo dompet pribadi, dan rekap penuh hanya bisa dilihat di Mode Bos (masukkan PIN dulu).";
+          if (topic === "purchases") {
+            const [hppRows, kasRows] = await Promise.all([fetchHppForRange(range.startStr, range.endStr), fetchKasForRange(range.startStr, range.endStr)]);
+            const summary = awGroupPurchases(hppRows, kasRows, action.supplierQuery || action.targetDescription || "");
+            if (!summary.groups.length) return `Belum ada catatan pembelian stok untuk ${range.label.toLowerCase()}.`;
+            const shopTxt = summary.groups.map((g) => `${g.supplierName} ${rupiah(g.totalAmount)}`).join(", ");
+            return `Belanja stok ${range.label}: total ${rupiah(summary.totalAmount)} di ${summary.supplierCount} toko (${shopTxt}).`;
           }
-          if (topic === "price" || topic === "stock") {
+          if (topic === "expenses") {
+            const kasRows = (await fetchKasForRange(range.startStr, range.endStr)).filter((k) => k && k.type === "keluar");
+            const total = kasRows.reduce((s, k) => s + (Number(k.jumlah) || 0), 0);
+            if (!kasRows.length) return `Belum ada pengeluaran kas untuk ${range.label.toLowerCase()}.`;
+            return `Pengeluaran ${range.label}: ${kasRows.length} catatan, total ${rupiah(total)}.`;
+          }
+          if (topic === "piutang") {
+            const g = groupPiutangList(piutangList || [], customers || [], todayStr());
+            const total = (g.unpaidGroups || []).reduce((s, x) => s + (Number(x.totalSisa || x.sisa) || 0), 0);
+            if (!g.unpaidGroups.length) return "Tidak ada piutang/kasbon pelanggan yang belum lunas.";
+            return `Piutang aktif: ${g.unpaidGroups.length} pelanggan, total ${rupiah(total)}.`;
+          }
+          if (topic === "utang") {
+            const aktif = (utangUsahaList || []).filter((e) => sisaUtangUsaha(e) > 0);
+            const tUsaha = aktif.reduce((s, e) => s + sisaUtangUsaha(e), 0);
+            const tKons = (suppliers || []).reduce((s, sp) => s + (Number(sp.saldoKonsinyasi) || 0), 0);
+            return `Total kewajiban toko ${rupiah(tUsaha + tKons)} (Utang usaha ${rupiah(tUsaha)}, konsinyasi ${rupiah(tKons)}).`;
+          }
+          if (topic === "notes") {
+            const open = (catatanList || []).filter((n) => !n.done);
+            if (!open.length) return "Tidak ada catatan toko yang belum selesai.";
+            return `Ada ${open.length} catatan aktif: ${open.slice(0, 3).map((n) => n.text).join("; ")}.`;
+          }
+          if (topic === "price" || topic === "stock" || topic === "hpp") {
+            const rawId = String(action.productId || "").trim();
             const q = String(action.productQuery || "").toLowerCase().trim();
-            const found = (products || []).find((p) => p.name.toLowerCase().includes(q));
-            if (!found) return `Produk "${action.productQuery || ""}" belum ketemu di daftar.`;
-            return `${found.name}: harga jual ${rupiah(found.price)}, stok ${found.trackStock ? (found.stock || 0) : "tidak dilacak"}.`;
+            const nameQ = String(action.productName || "").toLowerCase().trim();
+            const aliasId = (aliasMap && (aliasMap[q] || aliasMap[nameQ])) || "";
+            const list = products || [];
+            const found = (rawId && list.find((p) => p.id === rawId))
+              || (q && list.find((p) => String(p.id || "").toLowerCase() === q))
+              || (aliasId && list.find((p) => p.id === aliasId))
+              || (nameQ && list.find((p) => p.name.toLowerCase() === nameQ))
+              || (q && list.find((p) => p.name.toLowerCase() === q))
+              || (nameQ && list.find((p) => p.name.toLowerCase().includes(nameQ)))
+              || (q && list.find((p) => p.name.toLowerCase().includes(q)))
+              || (q.length >= 2 ? list.find((p) => q.includes(p.name.toLowerCase())) : null)
+              || (() => {
+                const toks = (nameQ || q).split(/\s+/).filter((t) => t.length >= 3);
+                if (!toks.length) return null;
+                let best = null, bestHits = 0;
+                for (const p of list) {
+                  const pn = String(p.name || "").toLowerCase();
+                  const hits = toks.filter((t) => pn.includes(t)).length;
+                  if (hits > bestHits) { bestHits = hits; best = p; }
+                }
+                return bestHits > 0 ? best : null;
+              })();
+            if (!found) {
+              const looksLikeId = /^[a-z0-9_-]{10,}$/i.test(action.productQuery || "") && !/\s/.test(action.productQuery || "");
+              const label = action.productName || (!looksLikeId && action.productQuery) || "yang dimaksud";
+              return `Produk "${label}" belum ketemu di daftar.`;
+            }
+            const stokTxt = found.trackStock ? (found.stock || 0) : "tidak dilacak";
+            if (isBos) {
+              const hppVal = Number(found.hpp) || 0;
+              const sellVal = Number(found.price) || 0;
+              const modalPart = hppVal > 0
+                ? `, modal/HPP ${rupiah(hppVal)} (untung ${rupiah(sellVal - hppVal)}/pcs)`
+                : `, modal/HPP belum diisi`;
+              return `${found.name}: harga jual ${rupiah(sellVal)}${modalPart}, stok ${stokTxt}.`;
+            }
+            return `${found.name}: harga jual ${rupiah(found.price)}, stok ${stokTxt}.`;
           }
           if (topic === "low_stock") {
-            const low = (products || []).filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3)).slice(0, 8);
+            const low = (products || [])
+              .filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3))
+              .sort((a, b) => (Number(a.stock) || 0) - (Number(b.stock) || 0))
+              .slice(0, 12);
             if (!low.length) return "Semua stok barang masih aman!";
             return `Stok menipis (${low.length} barang):\n` + low.map((p) => `• ${p.name}: sisa ${p.stock || 0}`).join("\n");
           }
           if (topic === "pribadi_today") {
-            if (!pribadi.length) return "Belum ada catatan pengambilan pribadi hari ini.";
-            return "Pengambilan pribadi hari ini:\n" + pribadi.map((p) => `• ${p.penerima}: ${(p.items || []).map((i) => `${i.name} x${i.qty}`).join(", ")}`).join("\n");
+            if (!pribadi.length) return `Belum ada catatan pengambilan pribadi (${range.label.toLowerCase()}).`;
+            return `Pengambilan pribadi ${range.label}:\n` + pribadi.map((p) => `• ${p.penerima}: ${(p.items || []).map((i) => `${i.name} x${i.qty}`).join(", ")}`).join("\n");
           }
           if (topic === "wallets") {
             const inc = (aiWallets || []).filter((w) => w.includeInTotal !== false);
@@ -18424,21 +18587,453 @@ function KasirAWStore() {
           }
           if (topic === "profit") {
             const profit = sales.reduce((s, t) => s + (Number(t.total) || 0) - (t.items || []).reduce((hs, it) => hs + (Number(it.hpp) || 0) * (Number(it.qty) || 0), 0), 0);
-            return `Hari ini (${sales.length}x transaksi): Omzet ${rupiah(omzet)}, estimasi laba kotor ${rupiah(profit)}.`;
+            return `${range.label} (${sales.length}x transaksi): Omzet ${rupiah(omzet)}, estimasi laba kotor ${rupiah(profit)}.`;
           }
           if (topic === "daily_recap") {
-            const low = (products || []).filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3)).slice(0, 5);
+            const [hppRows, kasRows] = await Promise.all([fetchHppForRange(range.startStr, range.endStr), fetchKasForRange(range.startStr, range.endStr)]);
+            const buySum = awGroupPurchases(hppRows, kasRows, "");
+            const kasOut = kasRows.filter((k) => k && k.type === "keluar").reduce((s, k) => s + (Number(k.jumlah) || 0), 0);
             const profit = sales.reduce((s, t) => s + (Number(t.total) || 0) - (t.items || []).reduce((hs, it) => hs + (Number(it.hpp) || 0) * (Number(it.qty) || 0), 0), 0);
-            return [
-              `Rekap ${namaToko || "AW Store"} hari ini:`,
-              `• Transaksi: ${sales.length}x | Omzet: ${rupiah(omzet)}`,
-              `• Tunai: ${rupiah(tunai)} | Non-Tunai: ${rupiah(omzet - tunai)}`,
-              `• Est. Laba Kotor: ${rupiah(profit)}`,
-              low.length ? `• Stok menipis: ${low.map((p) => `${p.name} (${p.stock || 0})`).join(", ")}` : "• Stok aman semua",
-              pribadi.length ? `• Ambil pribadi: ${pribadi.map((p) => `${p.penerima} (${(p.items || []).map((i) => `${i.name} x${i.qty}`).join(", ")})`).join("; ")}` : "• Belum ada ambil pribadi",
-            ].join("\n");
+            return `Rekap ${namaToko || "AW Store"} ${range.label}: omzet ${rupiah(omzet)} (${sales.length}x), laba kotor ${rupiah(profit)}, belanja stok ${rupiah(buySum.totalAmount)}, total kas keluar ${rupiah(kasOut)}.`;
           }
-          return `Penjualan hari ini: ${sales.length}x transaksi, total ${rupiah(omzet)} (Tunai ${rupiah(tunai)}, Non-Tunai ${rupiah(omzet - tunai)}).`;
+          return `Penjualan ${range.label}: ${sales.length}x transaksi, total ${rupiah(omzet)} (Tunai ${rupiah(tunai)}, Non-Tunai ${rupiah(omzet - tunai)}).`;
+        },
+        answerInfoQueryCard: async (action, isBos, aliasMap) => {
+          const topic = action && action.infoTopic;
+          if (topic === "profit" || topic === "wallets" || topic === "daily_recap" || topic === "hpp" || topic === "purchases" || topic === "expenses" || topic === "utang") {
+            if (!isBos) return null;
+          }
+          const range = awResolveDateRange(action, todayStr());
+          const isToday = range.preset === "today";
+          const findWalletSmart = (wList) => {
+            const rawId = String(action.walletId || "").trim().toLowerCase();
+            const qRaw = String(action.walletName || action.targetDescription || action.productQuery || action.productName || "").trim().toLowerCase();
+            const qSum = String(action.summary || "").trim().toLowerCase();
+            if (!rawId && !qRaw && !qSum) return null;
+            if (/^(semua|all|total|dompet|saldo|cek saldo semua dompet)$/i.test(qRaw) && !rawId) return null;
+            const normPhonetic = (s) => String(s || "").toLowerCase()
+              .replace(/\bbi\s*em\b/g, "bm").replace(/\bmb\b/g, "mb")
+              .replace(/\btf\b/g, "").replace(/[^a-z0-9]/g, "");
+            const expandShort = (s) => String(s || "").toLowerCase()
+              .replace(/\bbm\b/g, "bi em").replace(/\bop\b/g, "operasional").trim();
+            const exactId = rawId && wList.find((w) => String(w.id || "").toLowerCase() === rawId);
+            if (exactId) return exactId;
+            const matchBy = (str) => {
+              if (!str || /\bsemua\b/i.test(str)) return null;
+              const qExp = expandShort(str);
+              const qPh = normPhonetic(str);
+              return wList.find((w) => w.name.toLowerCase() === str)
+                || wList.find((w) => w.name.toLowerCase().includes(str) || (qExp && w.name.toLowerCase().includes(qExp)))
+                || (qPh.length >= 2 ? wList.find((w) => normPhonetic(w.name).includes(qPh)) : null)
+                || (() => {
+                  const toks = qExp.split(/\s+/).filter((t) => t.length >= 2 && !["cek", "uang", "duit", "saldo", "dompet", "di", "berapa", "ada", "itu", "semua"].includes(t));
+                  if (!toks.length) return null;
+                  let best = null, hitsBest = 0;
+                  for (const w of wList) {
+                    const wn = w.name.toLowerCase();
+                    const hits = toks.filter((t) => wn.includes(t)).length;
+                    if (hits > hitsBest) { hitsBest = hits; best = w; }
+                  }
+                  return hitsBest > 0 ? best : null;
+                })();
+            };
+            return matchBy(qRaw) || matchBy(qSum);
+          };
+
+          // === PEMBELIAN BARANG / BELANJA STOK ===
+          if (topic === "purchases") {
+            const filter = String(action.supplierQuery || action.targetDescription || "").trim();
+            const [hppRows, kasRows] = await Promise.all([
+              fetchHppForRange(range.startStr, range.endStr),
+              fetchKasForRange(range.startStr, range.endStr),
+            ]);
+            const summary = awGroupPurchases(hppRows, kasRows, filter);
+            if (!summary.groups.length) {
+              return {
+                kind: "ok",
+                title: "Belanja Stok",
+                badge: range.label,
+                message: filter
+                  ? `Belum ada catatan belanja stok di "${filter}" (${range.label.toLowerCase()}).`
+                  : `Belum ada catatan pembelian barang / belanja stok (${range.label.toLowerCase()}).`,
+                speechText: `Belum ada pembelian stok untuk ${range.label.toLowerCase()}${filter ? ` di ${filter}` : ""}.`,
+              };
+            }
+            const sections = summary.groups.map((g) => ({
+              heading: g.supplierName,
+              right: rupiah(g.totalAmount),
+              rows: g.items.slice(0, 12).map((it) => ({
+                label: it.name,
+                sub: it.isKasOnly
+                  ? (it.date && !isToday ? it.date : "Catatan kas manual")
+                  : `${it.qty} pcs · HPP ${rupiah(it.hpp)}/pcs${it.date && !isToday ? ` · ${it.date}` : ""}`,
+                value: rupiah(it.total),
+                tone: "normal",
+              })),
+            }));
+            const topShopSpeech = summary.groups.slice(0, 3).map((g) => `${g.supplierName} ${rupiah(g.totalAmount)}`).join(", ");
+            return {
+              kind: "wallets",
+              title: filter ? `Belanja · ${filter}` : "Belanja Stok",
+              badge: range.label,
+              total: rupiah(summary.totalAmount),
+              kpis: [
+                { label: "Total Toko", value: `${summary.supplierCount} toko` },
+                { label: "Total Barang", value: summary.totalPcs > 0 ? `${summary.totalItems} item · ${summary.totalPcs} pcs` : `${summary.totalItems} catatan` },
+              ],
+              sections,
+              speechText: `Belanja stok ${range.label}: total ${rupiah(summary.totalAmount)} di ${summary.supplierCount} toko (${topShopSpeech}).`,
+            };
+          }
+
+          // === PENGELUARAN KAS ===
+          if (topic === "expenses") {
+            const filter = String(action.supplierQuery || action.targetDescription || "").toLowerCase().trim();
+            const kasRows = (await fetchKasForRange(range.startStr, range.endStr))
+              .filter((k) => k && k.type === "keluar")
+              .filter((k) => !filter || `${k.kategori || ""} ${k.keterangan || ""} ${k.supplier || ""}`.toLowerCase().includes(filter));
+            if (!kasRows.length) {
+              return {
+                kind: "ok",
+                title: "Pengeluaran Kas",
+                badge: range.label,
+                message: `Belum ada catatan pengeluaran kas (${range.label.toLowerCase()}).`,
+                speechText: `Belum ada pengeluaran kas untuk ${range.label.toLowerCase()}.`,
+              };
+            }
+            const total = kasRows.reduce((s, k) => s + (Number(k.jumlah) || 0), 0);
+            const stokRows = kasRows.filter((k) => /belanja/i.test(k.kategori || "") && /(produk|stok|kulakan)/i.test(k.kategori || ""));
+            const opsRows = kasRows.filter((k) => !stokRows.includes(k));
+            const sumArr = (arr) => arr.reduce((s, k) => s + (Number(k.jumlah) || 0), 0);
+            const mapRow = (k) => ({
+              label: k.keterangan || k.kategori || "Pengeluaran",
+              sub: [k.supplier || "", k.sumber ? `dari ${k.sumber}` : "", (!isToday && k._date) ? k._date : ""].filter(Boolean).join(" · "),
+              value: rupiah(k.jumlah || 0),
+              tone: "normal",
+            });
+            const sections = [];
+            if (stokRows.length) sections.push({ heading: "Belanja Stok", right: rupiah(sumArr(stokRows)), rows: stokRows.slice(0, 12).map(mapRow) });
+            if (opsRows.length) sections.push({ heading: "Operasional & Lainnya", right: rupiah(sumArr(opsRows)), rows: opsRows.slice(0, 12).map(mapRow) });
+            return {
+              kind: "wallets",
+              title: "Pengeluaran Kas",
+              badge: range.label,
+              total: rupiah(total),
+              kpis: [
+                { label: "Belanja Stok", value: rupiah(sumArr(stokRows)) },
+                { label: "Operasional", value: rupiah(sumArr(opsRows)) },
+              ],
+              sections,
+              speechText: `Pengeluaran ${range.label}: total ${rupiah(total)} (${rupiah(sumArr(stokRows))} belanja stok, ${rupiah(sumArr(opsRows))} operasional).`,
+            };
+          }
+
+          // === DAFTAR TRANSAKSI & OMZET ===
+          if (topic === "transactions" || topic === "sales_today" || topic === "profit") {
+            const sales = isToday ? (todayTx || []).filter((t) => t && t._kind !== "pribadi") : await fetchSalesForRange(range.startStr, range.endStr);
+            const omzet = sales.reduce((s, t) => s + (Number(t.total) || 0), 0);
+            const tunai = sales.filter((t) => (t.metodeBayar || "tunai") === "tunai").reduce((s, t) => s + (Number(t.total) || 0), 0);
+            const profit = sales.reduce((s, t) => s + (Number(t.total) || 0) - (t.items || []).reduce((hs, it) => hs + (Number(it.hpp) || 0) * (Number(it.qty) || 0), 0), 0);
+            if (!sales.length) {
+              return {
+                kind: "ok",
+                title: topic === "profit" ? "Est. Laba Kotor" : "Penjualan",
+                badge: range.label,
+                message: `Belum ada transaksi penjualan (${range.label.toLowerCase()}).`,
+                speechText: `Belum ada transaksi penjualan untuk ${range.label.toLowerCase()}.`,
+              };
+            }
+            const itemAgg = new Map();
+            sales.forEach((t) => (t.items || []).forEach((it) => {
+              const nm = it.name || "Barang";
+              itemAgg.set(nm, (itemAgg.get(nm) || 0) + (Number(it.qty) || 1));
+            }));
+            const topItems = Array.from(itemAgg.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
+            const kpis = [
+              { label: "Omzet", value: rupiah(omzet) },
+              { label: isBos ? "Est. Laba Kotor" : "Transaksi", value: isBos ? rupiah(profit) : `${sales.length}x` },
+              { label: `Tunai`, value: rupiah(tunai) },
+              { label: "Non-Tunai", value: rupiah(omzet - tunai) },
+            ];
+            const sections = [];
+            if (topItems.length) {
+              sections.push({
+                heading: "Terlaris",
+                right: `${sales.length} nota`,
+                rows: topItems.map(([nm, q]) => ({ label: nm, value: `${q} pcs`, tone: "normal" })),
+              });
+            }
+            if (topic === "transactions") {
+              sections.push({
+                heading: "Nota Terbaru",
+                right: "",
+                rows: sales.slice().sort((a, b) => new Date(b.time || 0) - new Date(a.time || 0)).slice(0, 8).map((t) => ({
+                  label: (t.items || []).map((i) => `${i.name} ×${i.qty}`).join(", ") || "Transaksi",
+                  sub: [t.time ? new Date(t.time).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }) : "", t.metodeBayar || "tunai", (!isToday && t._date) ? t._date : ""].filter(Boolean).join(" · "),
+                  value: rupiah(t.total || 0),
+                  tone: "normal",
+                })),
+              });
+            }
+            return {
+              kind: "wallets",
+              title: topic === "profit" ? "Est. Laba Kotor" : "Penjualan",
+              badge: range.label,
+              total: topic === "profit" ? rupiah(profit) : rupiah(omzet),
+              kpis,
+              sections,
+              speechText: topic === "profit"
+                ? `Estimasi laba kotor ${range.label}: ${rupiah(profit)} dari omzet ${rupiah(omzet)}.`
+                : `Penjualan ${range.label}: ${sales.length}x transaksi, omzet ${rupiah(omzet)}, tunai ${rupiah(tunai)}, non-tunai ${rupiah(omzet - tunai)}.`,
+            };
+          }
+
+          // === PIUTANG / KASBON PELANGGAN ===
+          if (topic === "piutang") {
+            const g = groupPiutangList(piutangList || [], customers || [], todayStr());
+            const filter = String(action.targetDescription || action.productQuery || "").toLowerCase().trim();
+            const groups = (g.unpaidGroups || []).filter((x) => !filter || String(x.name || x.customerName || "").toLowerCase().includes(filter));
+            if (!groups.length) {
+              return {
+                kind: "ok",
+                title: "Piutang Pelanggan",
+                badge: "Lunas",
+                message: filter ? `Tidak ada piutang atas nama "${filter}".` : "Semua piutang pelanggan sudah lunas!",
+                speechText: filter ? `Tidak ada piutang atas nama ${filter}.` : "Tidak ada piutang pelanggan yang belum lunas.",
+              };
+            }
+            const total = groups.reduce((s, x) => s + (Number(x.totalSisa != null ? x.totalSisa : x.sisa) || 0), 0);
+            return {
+              kind: "list",
+              title: "Piutang Pelanggan",
+              badge: `${groups.length} orang`,
+              total: rupiah(total),
+              rows: groups.slice(0, 12).map((x) => ({
+                label: x.name || x.customerName || "Pelanggan",
+                sub: `${(x.entries || x.items || []).length || 1} nota${x.overdue ? " · Lewat tempo" : ""}`,
+                value: rupiah(x.totalSisa != null ? x.totalSisa : (x.sisa || 0)),
+                tone: x.overdue ? "danger" : "normal",
+              })),
+              speechText: `Ada ${groups.length} pelanggan dengan piutang total ${rupiah(total)}.`,
+            };
+          }
+
+          // === UTANG USAHA & KONSINYASI ===
+          if (topic === "utang") {
+            const aktif = (utangUsahaList || []).filter((e) => sisaUtangUsaha(e) > 0);
+            const kons = (suppliers || []).filter((s) => s && (Number(s.saldoKonsinyasi) || 0) > 0);
+            const tUsaha = aktif.reduce((s, e) => s + sisaUtangUsaha(e), 0);
+            const tKons = kons.reduce((s, sp) => s + (Number(sp.saldoKonsinyasi) || 0), 0);
+            if (!aktif.length && !kons.length) {
+              return { kind: "ok", title: "Utang Toko", badge: "Aman", message: "Tidak ada utang usaha maupun utang konsinyasi aktif!", speechText: "Toko tidak punya utang aktif saat ini." };
+            }
+            const sections = [];
+            if (aktif.length) {
+              sections.push({
+                heading: "Utang Usaha",
+                right: rupiah(tUsaha),
+                rows: aktif.slice(0, 10).map((e) => ({
+                  label: e.nama || e.pemberi || e.catatan || "Utang Usaha",
+                  sub: e.jatuhTempo ? `Jatuh tempo ${e.jatuhTempo}` : (e.kategori || ""),
+                  value: rupiah(sisaUtangUsaha(e)),
+                  tone: "normal",
+                })),
+              });
+            }
+            if (kons.length) {
+              sections.push({
+                heading: "Utang Konsinyasi (Titipan)",
+                right: rupiah(tKons),
+                rows: kons.slice(0, 10).map((s) => ({
+                  label: s.nama || "Supplier",
+                  sub: "Titipan sudah terjual",
+                  value: rupiah(Number(s.saldoKonsinyasi) || 0),
+                  tone: "normal",
+                })),
+              });
+            }
+            return {
+              kind: "wallets",
+              title: "Utang Toko",
+              badge: `${aktif.length + kons.length} aktif`,
+              total: rupiah(tUsaha + tKons),
+              kpis: [
+                { label: "Utang Usaha", value: rupiah(tUsaha) },
+                { label: "Konsinyasi", value: rupiah(tKons) },
+              ],
+              sections,
+              speechText: `Total kewajiban toko ${rupiah(tUsaha + tKons)}: utang usaha ${rupiah(tUsaha)}, konsinyasi ${rupiah(tKons)}.`,
+            };
+          }
+
+          // === CATATAN TOKO ===
+          if (topic === "notes") {
+            const open = (catatanList || []).filter((n) => !n.done);
+            if (!open.length) {
+              return { kind: "ok", title: "Catatan Toko", badge: "0", message: "Semua catatan toko sudah beres!", speechText: "Tidak ada catatan toko yang belum selesai." };
+            }
+            return {
+              kind: "list",
+              title: "Catatan Aktif",
+              badge: `${open.length} item`,
+              rows: open.slice(0, 12).map((n) => ({
+                label: n.text,
+                sub: n.area || "Umum",
+                value: n.priority === "tinggi" ? "Penting" : "",
+                tone: n.priority === "tinggi" ? "danger" : "normal",
+              })),
+              speechText: `Ada ${open.length} catatan aktif.`,
+            };
+          }
+
+          if (topic === "low_stock") {
+            const low = (products || [])
+              .filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3))
+              .sort((a, b) => (Number(a.stock) || 0) - (Number(b.stock) || 0))
+              .slice(0, 12);
+            if (!low.length) {
+              return { kind: "ok", title: "Stok Aman", badge: "OK", message: "Semua stok barang masih aman!" };
+            }
+            const zeroCount = low.filter((p) => (Number(p.stock) || 0) <= 0).length;
+            return {
+              kind: "list",
+              title: "Stok Menipis",
+              badge: `${low.length} barang`,
+              subtitle: zeroCount > 0 ? `${zeroCount} habis · ${low.length - zeroCount} hampir habis` : "Semua masih ada sisa sedikit",
+              rows: low.map((p) => {
+                const st = Number(p.stock) || 0;
+                return {
+                  label: p.name,
+                  value: st <= 0 ? "Habis" : `Sisa ${st}`,
+                  tone: st <= 0 ? "danger" : "warn",
+                };
+              }),
+            };
+          }
+          if (topic === "wallets") {
+            const wList = aiWallets || [];
+            const target = findWalletSmart(wList);
+            if (target) {
+              return {
+                kind: "wallet_single",
+                title: target.name,
+                badge: target.includeInTotal !== false ? "Dalam Total" : "Di luar Total",
+                total: rupiah(target.total || 0),
+                totalNeg: (Number(target.total) || 0) < 0,
+                kpis: [
+                  { label: "Tunai", value: rupiah(target.cash || 0), neg: (Number(target.cash) || 0) < 0 },
+                  { label: "Saldo Digital", value: rupiah(target.digital || 0), neg: (Number(target.digital) || 0) < 0 },
+                ],
+                speechText: `${target.name}: total ${rupiah(target.total || 0)}, tunai ${rupiah(target.cash || 0)}, saldo ${rupiah(target.digital || 0)}.`,
+              };
+            }
+            const inc = wList.filter((w) => w.includeInTotal !== false);
+            const exc = wList.filter((w) => w.includeInTotal === false);
+            const totalInc = inc.reduce((s, w) => s + (w.total || 0), 0);
+            const mapRow = (w) => ({
+              label: w.name,
+              sub: `Tunai ${rupiah(w.cash || 0)} · Saldo ${rupiah(w.digital || 0)}`,
+              value: rupiah(w.total || 0),
+              tone: (Number(w.total) || 0) < 0 ? "danger" : "normal",
+            });
+            const sections = [];
+            if (inc.length) sections.push({ heading: "Masuk dalam Total", right: rupiah(totalInc), rows: inc.map(mapRow) });
+            if (exc.length) {
+              const totalExc = exc.reduce((s, w) => s + (w.total || 0), 0);
+              sections.push({ heading: "Di luar Total", right: rupiah(totalExc), rows: exc.map(mapRow) });
+            }
+            return {
+              kind: "wallets",
+              title: "Total Dompet",
+              badge: rupiah(totalInc),
+              subtitle: `${inc.length} dompet utama`,
+              sections,
+            };
+          }
+          if (topic === "pribadi_today") {
+            const pribadi = isToday ? (todayTx || []).filter((t) => t && t._kind === "pribadi") : await fetchPribadiForRange(range.startStr, range.endStr);
+            if (!pribadi.length) return { kind: "ok", title: "Ambil Pribadi", badge: range.label, message: `Belum ada catatan pengambilan pribadi (${range.label.toLowerCase()}).` };
+            return {
+              kind: "list",
+              title: `Ambil Pribadi`,
+              badge: `${pribadi.length}x · ${range.label}`,
+              rows: pribadi.map((p) => ({
+                label: p.penerima || "Pribadi",
+                sub: (p.items || []).map((i) => `${i.name} ×${i.qty}`).join(", "),
+                value: p.totalHargaJual ? rupiah(p.totalHargaJual) : "",
+                tone: "normal",
+              })),
+            };
+          }
+          if (topic === "daily_recap") {
+            const [sales, pribadi, hppRows, kasRows] = await Promise.all([
+              isToday ? Promise.resolve((todayTx || []).filter((t) => t && t._kind !== "pribadi")) : fetchSalesForRange(range.startStr, range.endStr),
+              isToday ? Promise.resolve((todayTx || []).filter((t) => t && t._kind === "pribadi")) : fetchPribadiForRange(range.startStr, range.endStr),
+              fetchHppForRange(range.startStr, range.endStr),
+              fetchKasForRange(range.startStr, range.endStr),
+            ]);
+            const omzet = sales.reduce((s, t) => s + (Number(t.total) || 0), 0);
+            const tunai = sales.filter((t) => (t.metodeBayar || "tunai") === "tunai").reduce((s, t) => s + (Number(t.total) || 0), 0);
+            const profit = sales.reduce((s, t) => s + (Number(t.total) || 0) - (t.items || []).reduce((hs, it) => hs + (Number(it.hpp) || 0) * (Number(it.qty) || 0), 0), 0);
+            const buySum = awGroupPurchases(hppRows, kasRows, "");
+            const kasOut = kasRows.filter((k) => k && k.type === "keluar").reduce((s, k) => s + (Number(k.jumlah) || 0), 0);
+            const low = (products || []).filter((p) => p.trackStock && (Number(p.stock) || 0) <= (Number(p.stokMinimal) || 3));
+            const piutangAktif = (groupPiutangList(piutangList || [], customers || [], todayStr()).unpaidGroups || []).length;
+            return {
+              kind: "recap",
+              title: `Rekap ${namaToko || "AW Store"}`,
+              badge: range.label,
+              kpis: [
+                { label: "Omzet", value: rupiah(omzet) },
+                { label: "Est. Laba Kotor", value: rupiah(profit) },
+                { label: "Belanja Stok", value: rupiah(buySum.totalAmount) },
+                { label: "Total Kas Keluar", value: rupiah(kasOut) },
+              ],
+              rows: [
+                { label: `Transaksi (${sales.length}x)`, value: `Tunai ${rupiah(tunai)}`, tone: "normal" },
+                { label: "Non-Tunai", value: rupiah(omzet - tunai), tone: "normal" },
+                { label: "Toko belanja", value: buySum.supplierCount ? `${buySum.supplierCount} toko` : "Belum ada", tone: "normal" },
+                { label: "Stok menipis", value: low.length ? `${low.length} barang` : "Aman", tone: low.length ? "warn" : "ok" },
+                { label: "Piutang belum lunas", value: piutangAktif ? `${piutangAktif} orang` : "Aman", tone: piutangAktif ? "warn" : "ok" },
+                { label: "Ambil pribadi", value: pribadi.length ? `${pribadi.length} catatan` : "Belum ada", tone: "normal" },
+              ],
+              speechText: `Rekap ${namaToko || "AW Store"} ${range.label}: omzet ${rupiah(omzet)}, belanja stok ${rupiah(buySum.totalAmount)}, kas keluar ${rupiah(kasOut)}, stok menipis ${low.length} barang.`,
+            };
+          }
+          if (topic === "price" || topic === "stock" || topic === "hpp") {
+            const rawId = String(action.productId || "").trim();
+            const q = String(action.productQuery || "").toLowerCase().trim();
+            const nameQ = String(action.productName || "").toLowerCase().trim();
+            const aliasId = (aliasMap && (aliasMap[q] || aliasMap[nameQ])) || "";
+            const list = products || [];
+            const found = (rawId && list.find((p) => p.id === rawId))
+              || (q && list.find((p) => String(p.id || "").toLowerCase() === q))
+              || (aliasId && list.find((p) => p.id === aliasId))
+              || (nameQ && list.find((p) => p.name.toLowerCase() === nameQ))
+              || (q && list.find((p) => p.name.toLowerCase() === q))
+              || (nameQ && list.find((p) => p.name.toLowerCase().includes(nameQ)))
+              || (q && list.find((p) => p.name.toLowerCase().includes(q)))
+              || (q.length >= 2 ? list.find((p) => q.includes(p.name.toLowerCase())) : null);
+            if (!found) return null;
+            const stokTxt = found.trackStock ? `${found.stock || 0} pcs` : "Tidak dilacak";
+            const kpis = [
+              { label: "Harga Jual", value: rupiah(found.price) },
+              { label: "Stok", value: stokTxt },
+            ];
+            if (isBos) {
+              const hppVal = Number(found.hpp) || 0;
+              const sellVal = Number(found.price) || 0;
+              kpis.push({ label: "Modal / HPP", value: hppVal > 0 ? rupiah(hppVal) : "Belum diisi" });
+              kpis.push({ label: "Untung / pcs", value: hppVal > 0 ? rupiah(sellVal - hppVal) : "-" });
+            }
+            return {
+              kind: "product",
+              title: found.name,
+              badge: found.trackStock && (Number(found.stock) || 0) <= 0 ? "Habis" : "Aktif",
+              kpis,
+            };
+          }
+          return null;
         },
         executeAssistantAction: async (cmd) => {
           if (cmd.type === "add_to_cart") {
@@ -18511,32 +19106,70 @@ function KasirAWStore() {
             return { kind: "adjust_wallet", walletId: cmd.wallet.id, prevCash, prevDigital, linkedToStore: !!cmd.wallet.linkedToStore };
           }
           if (cmd.type === "purchase_stock") {
-            const prevProducts = products.map((p) => ({ ...p }));
             const updated = [...products];
             let totalSpent = cmd.totalCost || 0;
             let computed = 0;
+            let createdCount = 0;
+            let updatedCount = 0;
+            const createdProductIds = [];
+            const updatedItems = [];
             const dateStr = todayStr();
             const hppKey = `riwayat-hpp:${dateStr}`;
             const hr = await window.storage.get(hppKey).catch(() => null);
             const hppExisting = hr ? JSON.parse(hr.value) : [];
             const newRecords = [];
             for (const it of cmd.items) {
-              const cost = (Number(it.unitCost) || 0) * it.qty;
+              const qtyPcs = Math.max(1, Math.round(Number(it.qty) || 1));
+              const unitCost = Math.max(0, Math.round(Number(it.unitCost) || 0));
+              const cost = Number(it.lineAllocated) > 0 ? Math.round(Number(it.lineAllocated)) : unitCost * qtyPcs;
               computed += cost;
               if (it.product) {
                 const idx = updated.findIndex((p) => p.id === it.product.id);
                 if (idx >= 0) {
+                  updatedItems.push({
+                    id: updated[idx].id,
+                    qtyAdded: qtyPcs,
+                    prevName: updated[idx].name,
+                    prevHpp: updated[idx].hpp,
+                    prevPrice: updated[idx].price,
+                  });
                   updated[idx] = {
                     ...updated[idx],
-                    stock: (Number(updated[idx].stock) || 0) + it.qty,
-                    hpp: it.unitCost > 0 ? it.unitCost : updated[idx].hpp,
-                    price: it.updateSellPrice && it.suggestedPrice ? it.suggestedPrice : updated[idx].price,
+                    name: it.renameTo ? String(it.renameTo).trim() : updated[idx].name,
+                    stock: (Number(updated[idx].stock) || 0) + qtyPcs,
+                    hpp: unitCost > 0 ? unitCost : updated[idx].hpp,
+                    price: it.updateSellPrice && it.suggestedPrice ? Math.max(0, Math.round(Number(it.suggestedPrice))) : updated[idx].price,
                   };
+                  updatedCount += 1;
                   newRecords.push({
                     id: uid(), waktu: new Date().toISOString(), produkId: updated[idx].id, produkNama: updated[idx].name,
-                    supplierNama: cmd.supplierName || "", qty: it.qty, hpp: it.unitCost || updated[idx].hpp, totalBiaya: cost,
+                    supplierNama: it.shopName || cmd.supplierName || "", qty: qtyPcs, hpp: unitCost || updated[idx].hpp, totalBiaya: cost,
                   });
                 }
+              } else {
+                const newName = String(it.spokenName || it.productName || "Produk Baru").trim();
+                const np = {
+                  id: uid(),
+                  name: newName,
+                  price: Math.max(0, Math.round(Number(it.suggestedPrice) || 0)),
+                  hpp: unitCost,
+                  stock: qtyPcs,
+                  stokMinimal: 3,
+                  trackStock: true,
+                  category: it.category || "Umum",
+                  barcodes: [],
+                  favorite: false,
+                  wholesale: [],
+                  satuanList: [],
+                  satuanBeliList: [],
+                };
+                updated.push(np);
+                createdProductIds.push(np.id);
+                createdCount += 1;
+                newRecords.push({
+                  id: uid(), waktu: new Date().toISOString(), produkId: np.id, produkNama: np.name,
+                  supplierNama: it.shopName || cmd.supplierName || "", qty: qtyPcs, hpp: unitCost, totalBiaya: cost,
+                });
               }
             }
             if (!totalSpent) totalSpent = computed;
@@ -18549,7 +19182,8 @@ function KasirAWStore() {
             if (totalSpent > 0) {
               kasRes = await addKasEntry({ type: "keluar", kategori: "Belanja Produk (Stok)", keterangan: `Belanja nota AI${cmd.supplierName ? ` (${cmd.supplierName})` : ""}`, jumlah: totalSpent, supplier: cmd.supplierName || "", sumber: "laci" });
             }
-            return { kind: "purchase_stock", prevProducts, dateStr, recordIds: newRecords.map((r) => r.id), kasRes };
+            // Lightweight delta undo payload (never store all 230 full products inside log!)
+            return { kind: "purchase_stock", createdProductIds, updatedItems, dateStr, recordIds: newRecords.map((r) => r.id), kasRes, createdCount, updatedCount };
           }
           if (cmd.type === "create_product") {
             const np = {
@@ -18611,13 +19245,251 @@ function KasirAWStore() {
             const target = (aiWallets || []).find((w) => w.id === u.walletId);
             if (target) await dkAdjustWalletBalance(target, u.prevCash, u.prevDigital, false, "");
           } else if (u.kind === "purchase_stock") {
-            if (Array.isArray(u.prevProducts)) await saveProducts(u.prevProducts);
+            // Roll back products using lightweight deltas (preferred) or legacy prevProducts snapshot
+            if (Array.isArray(u.createdProductIds) || Array.isArray(u.updatedItems)) {
+              const createdSet = new Set(u.createdProductIds || []);
+              const updMap = new Map((u.updatedItems || []).map((x) => [x.id, x]));
+              const rolled = products
+                .filter((p) => !createdSet.has(p.id))
+                .map((p) => {
+                  const ch = updMap.get(p.id);
+                  if (!ch) return p;
+                  return {
+                    ...p,
+                    name: ch.prevName || p.name,
+                    stock: Math.max(0, (Number(p.stock) || 0) - (Number(ch.qtyAdded) || 0)),
+                    hpp: ch.prevHpp !== undefined ? ch.prevHpp : p.hpp,
+                    price: ch.prevPrice !== undefined ? ch.prevPrice : p.price,
+                  };
+                });
+              await saveProducts(rolled);
+            } else if (Array.isArray(u.prevProducts)) {
+              await saveProducts(u.prevProducts);
+            }
+            // Remove riwayat-hpp records added by this purchase
+            if (u.dateStr && Array.isArray(u.recordIds) && u.recordIds.length) {
+              const hppKey = `riwayat-hpp:${u.dateStr}`;
+              const recSet = new Set(u.recordIds);
+              const hr = await window.storage.get(hppKey).catch(() => null);
+              if (hr && hr.value) {
+                const kept = JSON.parse(hr.value).filter((r) => !recSet.has(r.id));
+                await window.storage.set(hppKey, JSON.stringify(kept));
+                setHppHistory((prev) => prev.filter((r) => !recSet.has(r.id)));
+              }
+            }
+            // Delete Kas entry (also refunds dompet and removes mirrored Keuangan transaction!)
             if (u.kasRes && u.kasRes.id) await deleteKasEntryById(u.kasRes.dateStr, u.kasRes.id);
           } else if (u.kind === "create_product" && u.productId) {
             await saveProducts(products.filter((p) => p.id !== u.productId));
           } else if (u.kind === "update_price" && u.productId) {
             await saveProducts(products.map((p) => (p.id === u.productId ? { ...p, price: u.prevPrice, hpp: u.prevHpp } : p)));
           }
+        },
+        scanAiDuplicates: async () => {
+          const dToday = todayStr();
+          const ym = dToday.slice(0, 7);
+          const dates = [dToday];
+          const dt = new Date(dToday + "T12:00:00");
+          dt.setDate(dt.getDate() - 1);
+          const dYest = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+          dates.push(dYest);
+          let dupKasCount = 0;
+          let dupKasAmount = 0;
+          let dupHppCount = 0;
+          let dupMirrorCount = 0;
+          let dupProductCount = 0;
+          const dupKasItems = [];
+          const dupHppItems = [];
+          const dupMirrorIds = [];
+          const hppQtyToDeduct = {};
+          for (const dStr of dates) {
+            const kasRes = await window.storage.get(`kas:${dStr}`).catch(() => null);
+            const kasArr = kasRes && kasRes.value ? (JSON.parse(kasRes.value) || []) : [];
+            const seenKas = new Map();
+            const keptKasIds = new Set();
+            kasArr.forEach((k) => {
+              if (!k) return;
+              const isAi = /^belanja nota ai/i.test(String(k.keterangan || "").trim());
+              if (!isAi) { keptKasIds.add(k.id); return; }
+              const sig = `${String(k.supplier || "").toLowerCase().trim()}|${Math.round(Number(k.jumlah) || 0)}|${String(k.keterangan || "").toLowerCase().trim()}`;
+              if (!seenKas.has(sig)) {
+                seenKas.set(sig, k);
+                keptKasIds.add(k.id);
+              } else {
+                dupKasCount += 1;
+                dupKasAmount += Math.round(Number(k.jumlah) || 0);
+                dupKasItems.push({ dateStr: dStr, entry: k });
+              }
+            });
+            // Check mirrored Keuangan entries (dompet-keuangan/tx/${ym})
+            if (dStr.slice(0, 7) === ym) {
+              try {
+                const snap = await rtdb.ref(`dompet-keuangan/tx/${ym}`).once("value");
+                const txMap = snap.val() || {};
+                const seenMir = new Set();
+                Object.keys(txMap).forEach((txId) => {
+                  const tx = txMap[txId];
+                  if (!tx || tx.date !== dStr) return;
+                  const isAiMir = /^belanja nota ai/i.test(String(tx.note || "").trim());
+                  if (!isAiMir) return;
+                  // Mark orphan mirror (linked Kas removed) OR duplicate mirror
+                  if (tx.linkedKasId && !keptKasIds.has(tx.linkedKasId)) {
+                    dupMirrorCount += 1;
+                    dupMirrorIds.push(txId);
+                  } else {
+                    const mSig = `${Math.round(Number(tx.amount) || 0)}|${String(tx.note || "").toLowerCase().trim()}`;
+                    if (seenMir.has(mSig)) {
+                      dupMirrorCount += 1;
+                      dupMirrorIds.push(txId);
+                    } else {
+                      seenMir.add(mSig);
+                    }
+                  }
+                });
+              } catch (e) {}
+            }
+            // Check duplicate riwayat-hpp rows on that day (keep 1 per produkNama+qty+totalBiaya+supplierNama)
+            const hppRes = await window.storage.get(`riwayat-hpp:${dStr}`).catch(() => null);
+            const hppArr = hppRes && hppRes.value ? (JSON.parse(hppRes.value) || []) : [];
+            const seenHpp = new Set();
+            hppArr.forEach((r) => {
+              if (!r) return;
+              const sig = `${String(r.produkNama || "").toLowerCase().trim()}|${Math.round(Number(r.qty) || 0)}|${Math.round(Number(r.totalBiaya) || 0)}|${String(r.supplierNama || "").toLowerCase().trim()}`;
+              if (!seenHpp.has(sig)) {
+                seenHpp.add(sig);
+              } else {
+                dupHppCount += 1;
+                dupHppItems.push({ dateStr: dStr, id: r.id, produkId: r.produkId, qty: Math.round(Number(r.qty) || 0) });
+                if (r.produkId) hppQtyToDeduct[r.produkId] = (hppQtyToDeduct[r.produkId] || 0) + Math.round(Number(r.qty) || 0);
+              }
+            });
+          }
+          // Check exact duplicate product names created by accidental double-taps (same lowercase name)
+          const seenProdName = new Map();
+          const dupProductIds = [];
+          (products || []).forEach((p) => {
+            const nm = String(p.name || "").toLowerCase().trim();
+            if (!nm) return;
+            if (!seenProdName.has(nm)) {
+              seenProdName.set(nm, p.id);
+            } else if (hppQtyToDeduct[p.id] || (Number(p.stock) || 0) >= 0) {
+              // Only count if referenced by duplicate HPP records or exact AI batch name
+              if (dupHppItems.some((x) => x.produkId === p.id)) {
+                dupProductCount += 1;
+                dupProductIds.push(p.id);
+              }
+            }
+          });
+          // Estimate auditLog bloat
+          let logBytes = 0;
+          try {
+            const lr = await window.storage.get("ai-assistant-log").catch(() => null);
+            if (lr && lr.value) logBytes = lr.value.length;
+          } catch (e) {}
+          return {
+            ym,
+            dupKasCount,
+            dupKasAmount,
+            dupHppCount,
+            dupMirrorCount,
+            dupProductCount,
+            logKb: Math.round(logBytes / 1024),
+            hasIssues: dupKasCount > 0 || dupHppCount > 0 || dupMirrorCount > 0 || dupProductCount > 0 || logBytes > 60000,
+            _plan: { dupKasItems, dupHppItems, dupMirrorIds, dupProductIds, hppQtyToDeduct },
+          };
+        },
+        cleanupAiDuplicates: async (scanResult) => {
+          const plan = scanResult && scanResult._plan;
+          if (!plan) return { ok: false, message: "Belum ada hasil pindai." };
+          const ym = scanResult.ym || todayStr().slice(0, 7);
+          // 1. Remove duplicate kas entries by date & refund dompet balance accurately
+          const kasByDate = new Map();
+          (plan.dupKasItems || []).forEach((x) => {
+            if (!kasByDate.has(x.dateStr)) kasByDate.set(x.dateStr, []);
+            kasByDate.get(x.dateStr).push(x.entry);
+          });
+          for (const [dStr, entries] of kasByDate.entries()) {
+            const key = `kas:${dStr}`;
+            const goneIds = new Set(entries.map((e) => e.id));
+            const res = await window.storage.get(key).catch(() => null);
+            const arr = res && res.value ? JSON.parse(res.value) : [];
+            await window.storage.set(key, JSON.stringify(arr.filter((e) => !goneIds.has(e.id))));
+            const refund = { laci: 0, saldo: 0, modal: 0, cadangan: 0 };
+            for (const e of entries) {
+              if (e.sumber && !e.noDompet) {
+                const neg = negasi(dampakKas(e));
+                Object.keys(neg).forEach((k) => { refund[k] = (refund[k] || 0) + (neg[k] || 0); });
+              }
+              await dkRemoveMirroredKasTx({ ...e, _date: dStr });
+            }
+            if (refund.laci || refund.saldo || refund.modal || refund.cadangan) {
+              await updateDompet(refund);
+            }
+          }
+          // 2. Remove any remaining duplicate/orphan Keuangan mirrored transactions
+          for (const txId of (plan.dupMirrorIds || [])) {
+            try { await rtdb.ref(`dompet-keuangan/tx/${ym}/${txId}`).remove(); } catch (e) {}
+          }
+          // 3. Remove duplicate riwayat-hpp rows
+          const hppByDate = new Map();
+          (plan.dupHppItems || []).forEach((x) => {
+            if (!hppByDate.has(x.dateStr)) hppByDate.set(x.dateStr, new Set());
+            hppByDate.get(x.dateStr).add(x.id);
+          });
+          const allGoneHppIds = new Set();
+          for (const [dStr, idSet] of hppByDate.entries()) {
+            idSet.forEach((id) => allGoneHppIds.add(id));
+            const key = `riwayat-hpp:${dStr}`;
+            const res = await window.storage.get(key).catch(() => null);
+            const arr = res && res.value ? JSON.parse(res.value) : [];
+            await window.storage.set(key, JSON.stringify(arr.filter((r) => !idSet.has(r.id))));
+          }
+          if (allGoneHppIds.size) {
+            setHppHistory((prev) => prev.filter((r) => !allGoneHppIds.has(r.id)));
+          }
+          // 4. Trim duplicated product stocks & remove exact duplicate AI-created product copies
+          const dupProdSet = new Set(plan.dupProductIds || []);
+          const qtyDeduct = plan.hppQtyToDeduct || {};
+          if (dupProdSet.size || Object.keys(qtyDeduct).length) {
+            const nextProds = (products || [])
+              .filter((p) => !dupProdSet.has(p.id))
+              .map((p) => {
+                const d = Number(qtyDeduct[p.id]) || 0;
+                if (!d) return p;
+                return { ...p, stock: Math.max(0, (Number(p.stock) || 0) - d) };
+              });
+            await saveProducts(nextProds);
+          }
+          // 5. Compact bloated ai-assistant-log (strip huge prevProducts blobs!)
+          try {
+            const lr = await window.storage.get("ai-assistant-log").catch(() => null);
+            if (lr && lr.value) {
+              const arr = JSON.parse(lr.value) || [];
+              const seenSig = new Set();
+              const compact = arr.slice(0, 60).map((it) => {
+                if (it && it.undoData && it.undoData.prevProducts) {
+                  const { prevProducts, ...restUndo } = it.undoData;
+                  return { ...it, undoData: restUndo };
+                }
+                return it;
+              }).filter((it) => {
+                if (!it || it.type !== "purchase_stock") return true;
+                const key = `${it.summary}|${String(it.time || "").slice(0, 16)}`;
+                if (seenSig.has(key)) return false;
+                seenSig.add(key);
+                return true;
+              });
+              await window.storage.set("ai-assistant-log", JSON.stringify(compact));
+            }
+          } catch (e) {}
+          try { window.dispatchEvent(new Event("cfo-kas-rev")); } catch (e) {}
+          loadKas();
+          loadHppHistory();
+          loadTodayTx();
+          return {
+            ok: true,
+            message: `Berhasil! ${plan.dupKasItems.length} kas ganda (${rupiah(scanResult.dupKasAmount || 0)}), ${plan.dupMirrorIds.length} mirror Keuangan, dan ${plan.dupHppItems.length} baris HPP ganda dibersihkan. Log diperingan!`,
+          };
         },
       },
     }) : null,

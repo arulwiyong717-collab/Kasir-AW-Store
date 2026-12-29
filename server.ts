@@ -55,16 +55,30 @@ app.post("/api/assistant/command", async (req, res) => {
     const imageBase64 = typeof body.imageBase64 === "string" ? body.imageBase64.replace(/^data:[^;]+;base64,/, "") : "";
     const imageMimeType = typeof body.imageMimeType === "string" ? body.imageMimeType : "";
 
-    if (!text && !audioBase64 && !imageBase64) {
+    const images: Array<{ base64: string; mimeType: string }> = [];
+    if (Array.isArray(body.images)) {
+      for (const im of body.images.slice(0, 4)) {
+        if (!im || typeof im !== "object") continue;
+        const b64 = typeof im.base64 === "string" ? im.base64.replace(/^data:[^;]+;base64,/, "") : "";
+        const mime = typeof im.mimeType === "string" ? im.mimeType : "image/jpeg";
+        if (b64 && ALLOWED_IMAGE_MIME.test(mime)) {
+          images.push({ base64: b64, mimeType: cleanMime(mime, "image/jpeg") });
+        }
+      }
+    } else if (imageBase64) {
+      if (!ALLOWED_IMAGE_MIME.test(imageMimeType || "image/jpeg")) {
+        res.status(400).json({ error: "Format gambar tidak didukung." });
+        return;
+      }
+      images.push({ base64: imageBase64, mimeType: cleanMime(imageMimeType, "image/jpeg") });
+    }
+
+    if (!text && !audioBase64 && images.length === 0) {
       res.status(400).json({ error: "Kirim teks, suara, atau foto terlebih dahulu." });
       return;
     }
     if (audioBase64 && !ALLOWED_AUDIO_MIME.test(audioMimeType || "audio/webm")) {
       res.status(400).json({ error: "Format audio tidak didukung." });
-      return;
-    }
-    if (imageBase64 && !ALLOWED_IMAGE_MIME.test(imageMimeType || "image/jpeg")) {
-      res.status(400).json({ error: "Format gambar tidak didukung." });
       return;
     }
 
@@ -96,8 +110,9 @@ app.post("/api/assistant/command", async (req, res) => {
       text,
       audioBase64: audioBase64 || undefined,
       audioMimeType: audioBase64 ? cleanMime(audioMimeType, "audio/webm") : undefined,
-      imageBase64: imageBase64 || undefined,
-      imageMimeType: imageBase64 ? cleanMime(imageMimeType, "image/jpeg") : undefined,
+      imageBase64: images[0]?.base64,
+      imageMimeType: images[0]?.mimeType,
+      images,
       history,
       context,
     });
@@ -122,8 +137,12 @@ app.post("/api/assistant/tts", async (req, res) => {
     const audio = await synthesizeIndonesianSpeech(text);
     res.json(audio);
   } catch (err) {
-    const e = err as Error & { httpStatus?: number };
-    res.status(e.httpStatus || 500).json({ error: e.message || "Gagal membuat balasan suara." });
+    const e = err as Error & { httpStatus?: number; quotaExhausted?: boolean; retryAfterSec?: number };
+    res.status(e.httpStatus || 500).json({
+      error: e.message || "Gagal membuat balasan suara.",
+      quotaExhausted: Boolean(e.quotaExhausted),
+      retryAfterSec: e.retryAfterSec,
+    });
   }
 });
 

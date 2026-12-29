@@ -9,6 +9,7 @@
   const LOG_STORAGE_KEY = "ai-assistant-log";
   const ROUTER_STORAGE_KEY = "awstore:ai-router-providers";
   const VOICE_MODE_KEY = "awstore:ai-voice-mode";
+  const TTS_MODE_KEY = "awstore:ai-tts-mode";
 
   const DEFAULT_PROVIDERS = [
     {
@@ -95,8 +96,80 @@ DOMPET (id|nama|t:tunai|d:digital):
 ${wallets}
 
 BALAS HANYA JSON valid:
-{"transcript":"...","replyText":"maks 2 kalimat","clarifyQuestion":"","needsOwnerPin":false,"actions":[{"type":"add_to_cart|record_pribadi|add_wallet_tx|adjust_wallet|purchase_stock|create_product|update_product_price|add_note|check_info|delete_tx|learn_alias","summary":"...","items":[{"productId":"","spokenName":"","productName":"","qty":1,"unitCost":0}],"penerima":"","kind":"keluar","pocket":"tunai","walletId":"","walletName":"","amount":0,"category":"","note":"","infoTopic":"","productQuery":"","targetCash":0,"targetDigital":0}]}
-ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh multi-action. "25rb"=25000, "1,5jt"=1500000. Jika MODE=KARYAWAN dan diminta hapus/saldo/stok/harga/profit -> needsOwnerPin:true.`;
+{"transcript":"...","replyText":"maks 2 kalimat","clarifyQuestion":"","needsOwnerPin":false,"actions":[{"type":"add_to_cart|record_pribadi|add_wallet_tx|adjust_wallet|purchase_stock|create_product|update_product_price|add_note|check_info|delete_tx|learn_alias","summary":"...","items":[{"productId":"","spokenName":"","productName":"","shopName":"","qty":1,"isiPcs":1,"lineSubtotal":0,"unitCost":0}],"penerima":"","kind":"keluar","pocket":"tunai","walletId":"","walletName":"","amount":0,"category":"","note":"","infoTopic":"price|hpp|stock|sales_today|profit|wallets|low_stock|pribadi_today|daily_recap|purchases|expenses|transactions|piutang|utang|notes","dateRange":"today|yesterday|week|month","supplierQuery":"","productQuery":"","targetCash":0,"targetDigital":0}]}
+ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh multi-action. "25rb"=25000, "1,5jt"=1500000. NOTA SHOPEE: gabung semua barang ke 1 purchase_stock (jangan spam create_product kosong!); isi shopName per barang bila terlihat, totalCost=total bayar, isiPcs=isi pack ("20pcs"->20), lineSubtotal=subtotal baris sebelum ongkir. Jika user revisi draft di [Draft: ...], JANGAN minta kirim ulang foto! Untuk pertanyaan belanja/pembelian barang pakai infoTopic:"purchases" (bukan daily_recap!), pengeluaran:"expenses", daftar laku:"transactions", kasbon pelanggan:"piutang", utang toko/konsinyasi:"utang", catatan:"notes", modal/HPP:"hpp". Jika MODE=KARYAWAN dan diminta hapus/saldo/stok/hpp/profit/purchases/expenses/utang -> needsOwnerPin:true.`;
+  }
+
+  function guessIsiPcsFromName(name) {
+    const m = String(name || "").match(/(?:^|\s)(\d{1,4})\s*(?:pcs|pc|biji|buah|btg|batang|isi)\b/i);
+    const n = m ? Number(m[1]) : 1;
+    return n >= 2 && n <= 1000 ? n : 1;
+  }
+
+  function allocateBatchHppClient(items, grandTotalOverride) {
+    const clean = (Array.isArray(items) ? items : []).map((it) => ({
+      name: String(it.productName || it.spokenName || it.name || "").trim(),
+      totalPcs: Math.max(1, Math.round(Number(it.totalPcs) || 1)),
+      lineSubtotal: Math.max(0, Math.round(Number(it.lineSubtotal) || 0)),
+    }));
+    if (!clean.length) return { rawSubtotal: 0, effectiveTotal: 0, extraFee: 0, rows: [] };
+    const rawSubtotal = clean.reduce((s, r) => s + r.lineSubtotal, 0);
+    const override = Math.round(Number(grandTotalOverride) || 0);
+    const effectiveTotal = override > 0 ? override : rawSubtotal;
+    const extraFee = effectiveTotal - rawSubtotal;
+    if (extraFee === 0) {
+      return {
+        rawSubtotal,
+        effectiveTotal,
+        extraFee: 0,
+        rows: clean.map((r) => ({ ...r, extraFeeShare: 0, allocatedTotal: r.lineSubtotal, hppPerPcs: Math.round(r.lineSubtotal / r.totalPcs) })),
+      };
+    }
+    let distributed = 0;
+    let largestIdx = 0;
+    let largestVal = -1;
+    const rows = clean.map((r, idx) => {
+      const weight = rawSubtotal > 0 ? r.lineSubtotal / rawSubtotal : 1 / clean.length;
+      const share = Math.round(extraFee * weight);
+      distributed += share;
+      const refVal = rawSubtotal > 0 ? r.lineSubtotal : r.totalPcs;
+      if (refVal > largestVal) { largestVal = refVal; largestIdx = idx; }
+      const allocatedTotal = Math.max(0, r.lineSubtotal + share);
+      return { ...r, extraFeeShare: share, allocatedTotal, hppPerPcs: Math.round(allocatedTotal / r.totalPcs) };
+    });
+    const remainder = extraFee - distributed;
+    if (remainder !== 0 && rows[largestIdx]) {
+      rows[largestIdx].extraFeeShare += remainder;
+      rows[largestIdx].allocatedTotal = Math.max(0, rows[largestIdx].lineSubtotal + rows[largestIdx].extraFeeShare);
+      rows[largestIdx].hppPerPcs = Math.round(rows[largestIdx].allocatedTotal / rows[largestIdx].totalPcs);
+    }
+    return { rawSubtotal, effectiveTotal, extraFee, rows };
+  }
+
+  function normalizePurchaseDraftItems(rawItems) {
+    return (Array.isArray(rawItems) ? rawItems : []).map((it, idx) => {
+      const label = String(it.productName || it.spokenName || "Barang Baru").trim();
+      const qtyOrder = Math.max(1, Math.round(Number(it.qty) || 1));
+      const isiRaw = Math.round(Number(it.isiPcs) || 0);
+      const isiPcs = isiRaw >= 1 ? isiRaw : guessIsiPcsFromName(label);
+      const totalPcs = Math.max(1, Math.round(Number(it.totalPcs) || qtyOrder * isiPcs));
+      const unitCostRaw = Math.max(0, Math.round(Number(it.unitCost) || 0));
+      const lineSubRaw = Math.max(0, Math.round(Number(it.lineSubtotal) || 0));
+      const lineSubtotal = lineSubRaw > 0 ? lineSubRaw : unitCostRaw * qtyOrder;
+      return {
+        ...it,
+        rowId: it.rowId || `row_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        productName: label,
+        spokenName: label,
+        qty: qtyOrder,
+        isiPcs,
+        totalPcs,
+        lineSubtotal,
+        unitCost: unitCostRaw,
+        shopName: String(it.shopName || "").trim(),
+        suggestedPrice: Math.max(0, Math.round(Number(it.suggestedPrice || it.price) || 0)),
+      };
+    });
   }
 
   function hasSpeechRecognition() {
@@ -268,7 +341,8 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       return w.id !== "kas-aw-store" && !w.linkedToStore;
     }
     if (t === "check_info") {
-      return action.infoTopic === "profit" || action.infoTopic === "wallets" || action.infoTopic === "daily_recap";
+      const topic = action.infoTopic;
+      return topic === "profit" || topic === "hpp" || topic === "wallets" || topic === "daily_recap" || topic === "purchases" || topic === "expenses" || topic === "utang";
     }
     return false;
   }
@@ -279,7 +353,7 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     return `${sign}Rp ${Math.abs(val).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ".")}`;
   }
 
-  function compressImageToBase64(file, maxDim = 1280, quality = 0.78) {
+  function compressImageToBase64(file, maxDim = 1024, quality = 0.72) {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
       reader.onerror = () => reject(new Error("Gagal membaca foto."));
@@ -409,13 +483,20 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     const [orbState, setOrbState] = useState("idle"); // idle | listening | thinking | speaking
     const [thinkingLabel, setThinkingLabel] = useState("Memproses cepat...");
     const [online, setOnline] = useState(() => (typeof navigator !== "undefined" ? navigator.onLine : true));
-    const [muted, setMuted] = useState(() => loadStoredJson(MUTE_KEY, false));
+    // "natural" (Gemini natural voice only, never ambushes with robotic voice) | "device" (browser voice) | "off" (silent)
+    const [ttsMode, setTtsMode] = useState(() => {
+      const saved = loadStoredJson(TTS_MODE_KEY, null);
+      if (saved === "natural" || saved === "device" || saved === "off") return saved;
+      const legacyMuted = loadStoredJson(MUTE_KEY, false);
+      return legacyMuted ? "off" : "natural";
+    });
+    const [ttsNotice, setTtsNotice] = useState("");
     const [inputText, setInputText] = useState("");
-    const [pendingImage, setPendingImage] = useState(null); // { dataUrl, base64, mimeType }
+    const [pendingImages, setPendingImages] = useState([]); // Array<{ id, dataUrl, base64, mimeType, name }>
+    const [attachMenuOpen, setAttachMenuOpen] = useState(false);
     const [messages, setMessages] = useState([]);
     const [errorMsg, setErrorMsg] = useState("");
     const [recording, setRecording] = useState(false);
-    const [recordSec, setRecordSec] = useState(0);
     const [voiceMode, setVoiceMode] = useState(() => {
       const saved = loadStoredJson(VOICE_MODE_KEY, null);
       if (saved === "fast" || saved === "hd") return saved;
@@ -429,6 +510,11 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     const [newAliasPhrase, setNewAliasPhrase] = useState("");
     const [newAliasProdId, setNewAliasProdId] = useState("");
     const [priceUpdates, setPriceUpdates] = useState({}); // draftKey -> { [idx]: bool }
+    const [savingDraftKeys, setSavingDraftKeys] = useState({}); // "msgId:idx" -> true
+    const [dupScan, setDupScan] = useState(null);
+    const [dupScanning, setDupScanning] = useState(false);
+    const [dupCleaning, setDupCleaning] = useState(false);
+    const [dupMsg, setDupMsg] = useState("");
 
     // 9Router-style Multi-Provider Failover State (stored strictly locally on this device)
     const [providers, setProviders] = useState(() => {
@@ -443,18 +529,32 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     const [newProvModel, setNewProvModel] = useState("openrouter/free");
     const [provTestResult, setProvTestResult] = useState({}); // id -> { ok, msg }
 
+    const savingDraftKeysRef = useRef({});
     const mediaRecRef = useRef(null);
     const mediaChunksRef = useRef([]);
     const mediaStreamRef = useRef(null);
-    const recTimerRef = useRef(null);
     const speechRecRef = useRef(null);
+    const finalTranscriptRef = useRef("");
     const speechTextRef = useRef("");
+    const userStoppedRecRef = useRef(false);
+    const discardRecRef = useRef(false);
+    const speechGenRef = useRef(0);
+    const ttsAbortRef = useRef(null);
+    const ttsCooldownRef = useRef(0);
+    const tgMissingUntilRef = useRef(0);
     const abortRef = useRef(null);
     const audioElRef = useRef(null);
-    const fileInputRef = useRef(null);
+    const cameraInputRef = useRef(null);
+    const galleryInputRef = useRef(null);
+    const pendingImagesRef = useRef([]);
+    const sendCommandRef = useRef(null);
     const scrollEndRef = useRef(null);
     const dragRef = useRef(null);
     const undoTimerRef = useRef(null);
+
+    useEffect(() => {
+      pendingImagesRef.current = pendingImages;
+    }, [pendingImages]);
 
     const [orbPos, setOrbPos] = useState(() => {
       const saved = loadStoredJson(ORB_POS_KEY, null);
@@ -486,11 +586,83 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
         if (r && r.value) {
           try {
             const arr = JSON.parse(r.value);
-            if (Array.isArray(arr)) setAuditLog(arr);
+            if (Array.isArray(arr)) {
+              let hadBloat = false;
+              const slim = arr.slice(0, 60).map((it) => {
+                if (it && it.undoData && it.undoData.prevProducts) {
+                  hadBloat = true;
+                  const { prevProducts, ...restUndo } = it.undoData;
+                  return { ...it, undoData: restUndo };
+                }
+                return it;
+              });
+              setAuditLog(slim);
+              if (hadBloat && window.storage && window.storage.set) {
+                window.storage.set(LOG_STORAGE_KEY, JSON.stringify(slim)).catch(() => {});
+              }
+            }
           } catch (e) {}
         }
       }).catch(() => {});
     }, []);
+
+    const compactAuditEntry = (entry) => {
+      if (!entry || !entry.undoData || !entry.undoData.prevProducts) return entry;
+      const { prevProducts, ...restUndo } = entry.undoData;
+      return { ...entry, undoData: restUndo };
+    };
+
+    const persistAuditLog = useCallback((nextArr) => {
+      const slim = (Array.isArray(nextArr) ? nextArr : []).slice(0, 60).map(compactAuditEntry);
+      try {
+        if (window.storage && window.storage.set) {
+          window.storage.set(LOG_STORAGE_KEY, JSON.stringify(slim)).catch(() => {});
+        }
+      } catch (e) {}
+    }, []);
+
+    const runDupScan = useCallback(async () => {
+      if (!api.scanAiDuplicates) return;
+      setDupScanning(true);
+      try {
+        const res = await api.scanAiDuplicates();
+        setDupScan(res);
+      } catch (e) {
+        setDupMsg("Gagal memindai duplikat: " + (e && e.message ? e.message : "error"));
+      } finally {
+        setDupScanning(false);
+      }
+    }, [api]);
+
+    const runDupCleanup = useCallback(async () => {
+      if (!api.cleanupAiDuplicates || !dupScan || dupCleaning) return;
+      setDupCleaning(true);
+      setDupMsg("");
+      try {
+        const res = await api.cleanupAiDuplicates(dupScan);
+        setDupMsg(res && res.message ? res.message : "Pembersihan selesai.");
+        if (api.notify) api.notify("Duplikat AI berhasil dirapikan!");
+        // Refresh in-memory auditLog too
+        if (window.storage && window.storage.get) {
+          const lr = await window.storage.get(LOG_STORAGE_KEY).catch(() => null);
+          if (lr && lr.value) {
+            try { setAuditLog(JSON.parse(lr.value) || []); } catch (e) {}
+          }
+        }
+        const after = await api.scanAiDuplicates();
+        setDupScan(after);
+      } catch (e) {
+        setDupMsg("Gagal membersihkan: " + (e && e.message ? e.message : "error"));
+      } finally {
+        setDupCleaning(false);
+      }
+    }, [api, dupScan, dupCleaning]);
+
+    useEffect(() => {
+      if (open && subTab === "log" && isBos && api.scanAiDuplicates && !dupScan && !dupScanning) {
+        runDupScan();
+      }
+    }, [open, subTab, isBos, api, dupScan, dupScanning, runDupScan]);
 
     const persistAliases = useCallback(async (next) => {
       setAliases(next);
@@ -502,28 +674,17 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     }, []);
 
     const appendLog = useCallback(async (entry) => {
-      setAuditLog((prev) => {
-        const next = [entry, ...prev].slice(0, 80);
-        try {
-          if (window.storage && window.storage.set) {
-            window.storage.set(LOG_STORAGE_KEY, JSON.stringify(next)).catch(() => {});
-          }
-        } catch (e) {}
-        return next;
-      });
-    }, []);
+      const slimEntry = compactAuditEntry(entry);
+      const next = [slimEntry, ...auditLog].slice(0, 60);
+      setAuditLog(next);
+      persistAuditLog(next);
+    }, [auditLog, persistAuditLog]);
 
     const markLogUndone = useCallback(async (logId) => {
-      setAuditLog((prev) => {
-        const next = prev.map((it) => (it.id === logId ? { ...it, undone: true } : it));
-        try {
-          if (window.storage && window.storage.set) {
-            window.storage.set(LOG_STORAGE_KEY, JSON.stringify(next)).catch(() => {});
-          }
-        } catch (e) {}
-        return next;
-      });
-    }, []);
+      const next = auditLog.map((it) => (it.id === logId ? { ...it, undone: true } : it));
+      setAuditLog(next);
+      persistAuditLog(next);
+    }, [auditLog, persistAuditLog]);
 
     const showUndoBanner = useCallback((label, logId) => {
       if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
@@ -538,13 +699,18 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       }
     }, [messages, open, subTab]);
 
-    // Check Telegram status & sync store catalog softly every 15s when connected
+    // Check Telegram status & sync store catalog softly every 15s (pause 10m if 404/static host)
     useEffect(() => {
       let alive = true;
       const syncTg = async () => {
         if (!online) return;
+        if (tgMissingUntilRef.current > Date.now()) return;
         try {
           const r = await fetch("/api/telegram/status");
+          if (r.status === 404) {
+            tgMissingUntilRef.current = Date.now() + 10 * 60 * 1000;
+            return;
+          }
           if (!r.ok) return;
           const st = await r.json();
           if (!alive) return;
@@ -569,9 +735,20 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       try { window.localStorage.setItem(ROUTER_STORAGE_KEY, JSON.stringify(next)); } catch (e) {}
     }, []);
 
+    // Strict cancellation token: mathematically prevents stale voice from ever starting after Stop/Mic/Close!
     const stopSpeech = useCallback(() => {
+      speechGenRef.current += 1;
+      if (ttsAbortRef.current) {
+        try { ttsAbortRef.current.abort(); } catch (e) {}
+        ttsAbortRef.current = null;
+      }
       if (audioElRef.current) {
-        try { audioElRef.current.pause(); audioElRef.current.src = ""; } catch (e) {}
+        try {
+          audioElRef.current.onended = null;
+          audioElRef.current.onerror = null;
+          audioElRef.current.pause();
+          audioElRef.current.src = "";
+        } catch (e) {}
         audioElRef.current = null;
       }
       if (typeof window !== "undefined" && window.speechSynthesis) {
@@ -580,37 +757,67 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       setOrbState((st) => (st === "speaking" ? "idle" : st));
     }, []);
 
-    const speakWithBrowserFallback = useCallback((text) => {
+    const speakWithDeviceVoice = useCallback((text, gen) => {
+      if (gen !== speechGenRef.current) return;
       if (typeof window === "undefined" || !window.speechSynthesis || !text) {
-        setOrbState("idle");
+        if (gen === speechGenRef.current) setOrbState("idle");
         return;
       }
       try {
         window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(String(text).slice(0, 260));
+        const clean = String(text).replace(/[*_`#>]+/g, "").replace(/\s+/g, " ").trim().slice(0, 240);
+        const utter = new SpeechSynthesisUtterance(clean);
         utter.lang = "id-ID";
-        utter.rate = 1.06;
+        utter.rate = 1.04;
         const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
-        const idVoice = voices.find((v) => /id[-_]ID/i.test(v.lang)) || voices.find((v) => /^id/i.test(v.lang));
-        if (idVoice) utter.voice = idVoice;
-        utter.onend = () => setOrbState("idle");
-        utter.onerror = () => setOrbState("idle");
+        const idVoices = voices.filter((v) => /id[-_]ID/i.test(v.lang) || /^id/i.test(v.lang));
+        const best = idVoices.find((v) => /natural|neural|gadis|ardi|google bahasa indonesia/i.test(v.name)) || idVoices[0];
+        if (best) utter.voice = best;
+        utter.onend = () => {
+          if (gen === speechGenRef.current) setOrbState("idle");
+        };
+        utter.onerror = () => {
+          if (gen === speechGenRef.current) setOrbState("idle");
+        };
+        if (gen !== speechGenRef.current) return;
         setOrbState("speaking");
         window.speechSynthesis.speak(utter);
       } catch (e) {
-        setOrbState("idle");
+        if (gen === speechGenRef.current) setOrbState("idle");
       }
     }, []);
 
-    const speakReply = useCallback(async (text) => {
-      if (muted || !text) return;
-      const serverCooling = cooldowns["server-aw"] && cooldowns["server-aw"] > Date.now();
-      if (!online || serverCooling) {
-        speakWithBrowserFallback(text);
+    const speakReply = useCallback(async (text, forceMode) => {
+      const mode = forceMode || ttsMode;
+      if (mode === "off" || !text) return;
+
+      // Always cancel any prior speech/fetch first so 2 voices NEVER overlap
+      stopSpeech();
+      const gen = speechGenRef.current;
+
+      if (mode === "device") {
+        speakWithDeviceVoice(text, gen);
         return;
       }
+
+      // mode === "natural": ONLY use the nice Gemini voice (NEVER ambush with robotic voice!)
+      if (!online) {
+        setTtsNotice("Sedang offline — suara natural sementara jeda.");
+        return;
+      }
+      const serverCooling = cooldowns["server-aw"] && cooldowns["server-aw"] > Date.now();
+      if (serverCooling) {
+        setTtsNotice("Server suara natural tidak terjangkau. Pilih 'Suara HP' jika ingin suara perangkat.");
+        return;
+      }
+      if (ttsCooldownRef.current > Date.now()) {
+        setTtsNotice("Kuota suara natural harian sedang penuh — balasan otomatis hening. Pilih 'Suara HP' di atas jika perlu suara.");
+        return;
+      }
+
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 5500);
+      ttsAbortRef.current = ctrl;
+      const timer = setTimeout(() => ctrl.abort(), 11000);
       try {
         setOrbState("speaking");
         const r = await fetch("/api/assistant/tts", {
@@ -620,31 +827,57 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
           signal: ctrl.signal,
         });
         clearTimeout(timer);
-        if (!r.ok) {
-          speakWithBrowserFallback(text);
+        if (ttsAbortRef.current === ctrl) ttsAbortRef.current = null;
+        if (gen !== speechGenRef.current) return;
+
+        let data = {};
+        try { data = await r.json(); } catch (e) {}
+        if (gen !== speechGenRef.current) return;
+
+        if (r.status === 429 || (data && data.quotaExhausted)) {
+          const waitMs = Math.max(60000, ((data && data.retryAfterSec) || 1800) * 1000);
+          ttsCooldownRef.current = Date.now() + waitMs;
+          setTtsNotice("Kuota suara natural harian penuh — balasan otomatis hening. Klik 'Suara' di atas untuk ganti ke 'Suara HP' atau 'Hening'.");
+          setOrbState("idle");
           return;
         }
-        const data = await r.json();
-        if (!data || !data.audioBase64) {
-          speakWithBrowserFallback(text);
+        if (r.status === 404) {
+          setTtsNotice("Suara natural butuh server AI Studio. Pilih 'Suara HP' untuk suara di GitHub.");
+          setOrbState("idle");
           return;
         }
+        if (!r.ok || !data || !data.audioBase64) {
+          setOrbState("idle");
+          return;
+        }
+        setTtsNotice("");
         const audio = new Audio(`data:${data.mimeType || "audio/wav"};base64,${data.audioBase64}`);
         audioElRef.current = audio;
-        audio.onended = () => setOrbState("idle");
-        audio.onerror = () => speakWithBrowserFallback(text);
-        await audio.play().catch(() => speakWithBrowserFallback(text));
+        audio.onended = () => {
+          if (gen === speechGenRef.current) setOrbState("idle");
+        };
+        audio.onerror = () => {
+          if (gen === speechGenRef.current) setOrbState("idle");
+        };
+        await audio.play().catch(() => {
+          if (gen === speechGenRef.current) setOrbState("idle");
+        });
       } catch (e) {
         clearTimeout(timer);
-        speakWithBrowserFallback(text);
+        if (ttsAbortRef.current === ctrl) ttsAbortRef.current = null;
+        if (gen === speechGenRef.current) setOrbState("idle");
       }
-    }, [muted, online, cooldowns, speakWithBrowserFallback]);
+    }, [ttsMode, online, cooldowns, stopSpeech, speakWithDeviceVoice]);
 
-    const toggleMute = () => {
-      setMuted((prev) => {
-        const next = !prev;
-        try { window.localStorage.setItem(MUTE_KEY, JSON.stringify(next)); } catch (e) {}
-        if (next) stopSpeech();
+    const cycleTtsMode = () => {
+      stopSpeech();
+      setTtsNotice("");
+      setTtsMode((prev) => {
+        const next = prev === "natural" ? "device" : prev === "device" ? "off" : "natural";
+        try {
+          window.localStorage.setItem(TTS_MODE_KEY, JSON.stringify(next));
+          window.localStorage.setItem(MUTE_KEY, JSON.stringify(next === "off"));
+        } catch (e) {}
         return next;
       });
     };
@@ -693,8 +926,10 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       };
 
       if (action.type === "check_info") {
-        const infoText = api.answerInfoQuery ? api.answerInfoQuery(action, isBos, aliases) : "Info belum tersedia.";
-        return { ok: true, message: infoText };
+        const infoCard = api.answerInfoQueryCard ? await api.answerInfoQueryCard(action, isBos, aliases) : null;
+        const infoText = (infoCard && infoCard.speechText)
+          || (api.answerInfoQuery ? await api.answerInfoQuery(action, isBos, aliases) : "Info belum tersedia.");
+        return { ok: true, message: infoText, card: infoCard };
       }
 
       if (action.type === "learn_alias") {
@@ -793,39 +1028,64 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       }
 
       if (action.type === "purchase_stock") {
-        const resolved = (action.items || []).map((it) => {
-          const p = matchProduct(it.productName || it.spokenName, it.productId, products, aliases);
+        const normItems = normalizePurchaseDraftItems(action.items);
+        const alloc = allocateBatchHppClient(normItems, action.totalCost);
+        const resolved = normItems.map((it, i) => {
+          const a = alloc.rows[i] || { totalPcs: it.totalPcs, hppPerPcs: 0, allocatedTotal: it.lineSubtotal };
+          const p = it.forceNew ? null : matchProduct(it.productName || it.spokenName, it.productId, products, aliases);
+          const sellPrice = Math.max(0, Math.round(Number(it.suggestedPrice) || 0));
           return {
             product: p,
-            spokenName: it.spokenName || it.productName || "Barang",
-            qty: Math.max(1, Math.round(Number(it.qty) || 1)),
-            unitCost: Math.round(Number(it.unitCost) || 0),
-            updateSellPrice: Boolean(opts.updateSellPriceMap && it.idx !== undefined && opts.updateSellPriceMap[it.idx]),
-            suggestedPrice: it.suggestedPrice ? Math.round(Number(it.suggestedPrice)) : null,
+            spokenName: String(it.productName || it.spokenName || "Barang Baru").trim(),
+            productName: String(it.productName || it.spokenName || "Barang Baru").trim(),
+            qty: a.totalPcs,
+            unitCost: a.hppPerPcs,
+            lineAllocated: a.allocatedTotal,
+            updateSellPrice: Boolean(sellPrice > 0 || (opts.updateSellPriceMap && it.idx !== undefined && opts.updateSellPriceMap[it.idx])),
+            suggestedPrice: sellPrice > 0 ? sellPrice : null,
+            shopName: String(it.shopName || "").trim(),
+            category: it.category || "Umum",
           };
         });
         const undoData = await api.executeAssistantAction({
           type: "purchase_stock",
           supplierName: action.supplierName || "",
           items: resolved,
-          totalCost: Math.round(Number(action.totalCost) || 0),
+          totalCost: alloc.effectiveTotal,
         });
-        const summary = `Belanja ${resolved.length} item${action.supplierName ? ` (${action.supplierName})` : ""}`;
+        const cNew = (undoData && undoData.createdCount) || resolved.filter((r) => !r.product).length;
+        const cUpd = (undoData && undoData.updatedCount) || resolved.filter((r) => r.product).length;
+        const parts = [];
+        if (cNew > 0) parts.push(`${cNew} produk baru`);
+        if (cUpd > 0) parts.push(`${cUpd} stok ditambah`);
+        const summary = `Belanja ${parts.join(", ") || `${resolved.length} item`}${action.supplierName ? ` (${action.supplierName})` : ""}`;
         await appendLog({ ...baseLog, summary, undoData });
         showUndoBanner(summary, logId);
-        return { ok: true, logId, message: `${summary} berhasil masuk stok & kas!` };
+        return { ok: true, logId, message: `${summary} • Total ${fmtRp(alloc.effectiveTotal)} tersimpan!` };
       }
 
       if (action.type === "create_product" || action.type === "update_product_price") {
+        const cleanQty = Math.max(0, Math.round(Number(action.stock) || 0));
+        const cleanTotalBuy = Math.max(0, Math.round(Number(action.totalCost) || 0));
+        const cleanHpp = cleanTotalBuy > 0 && cleanQty > 0
+          ? Math.round(cleanTotalBuy / cleanQty)
+          : Math.max(0, Math.round(Number(action.hpp) || 0));
         const undoData = await api.executeAssistantAction({
           ...action,
+          productName: String(action.productName || action.summary || "Produk Baru").trim(),
+          hpp: cleanHpp,
+          price: Math.max(0, Math.round(Number(action.price) || 0)),
+          stock: cleanQty,
           product: action.type === "update_product_price"
             ? matchProduct(action.productName || action.spokenAlias, action.productId, products, aliases)
             : null,
         });
-        await appendLog({ ...baseLog, undoData });
-        showUndoBanner(action.summary || "Produk diperbarui", logId);
-        return { ok: true, logId, message: `${action.summary || "Produk"} tersimpan.` };
+        const label = action.type === "create_product"
+          ? `Produk baru ${String(action.productName || "").trim()} (${cleanQty} pcs, HPP ${fmtRp(cleanHpp)})`
+          : (action.summary || "Produk diperbarui");
+        await appendLog({ ...baseLog, summary: label, undoData });
+        showUndoBanner(label, logId);
+        return { ok: true, logId, message: `${label} tersimpan.` };
       }
 
       if (action.type === "add_note") {
@@ -864,6 +1124,7 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     const callSingleProvider = async (prov, payload, signal) => {
       const startedAt = Date.now();
       if (prov.type === "server") {
+        const imgs = Array.isArray(payload.images) ? payload.images : [];
         const resp = await fetch("/api/assistant/command", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -871,8 +1132,7 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
             text: payload.text || "",
             audioBase64: payload.audioBase64 || undefined,
             audioMimeType: payload.audioMimeType || undefined,
-            imageBase64: payload.imageBase64 || undefined,
-            imageMimeType: payload.imageMimeType || undefined,
+            images: imgs.map((im) => ({ base64: im.base64, mimeType: im.mimeType })),
             history: payload.history,
             context: payload.ctx,
           }),
@@ -907,18 +1167,22 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
         headers["X-Title"] = "AW Store Kasir";
       }
 
+      const imgs = Array.isArray(payload.images) ? payload.images : [];
       const sysPrompt = buildCompactClientSysPrompt(payload.ctx);
       const userText = [
         payload.history && payload.history.length
           ? "Konteks:\n" + payload.history.map((m) => `${m.role === "user" ? "U" : "A"}: ${m.text}`).join("\n")
           : "",
-        payload.text ? `Perintah: ${payload.text}` : payload.imageBase64 ? "Baca foto nota/produk ini." : "",
+        payload.text ? `Perintah: ${payload.text}` : imgs.length ? "Baca foto/gambar terlampir." : "",
       ].filter(Boolean).join("\n\n");
 
-      const userContent = payload.imageBase64
+      const userContent = imgs.length > 0
         ? [
-            { type: "text", text: userText || "Baca foto nota/produk ini." },
-            { type: "image_url", image_url: { url: `data:${payload.imageMimeType || "image/jpeg"};base64,${payload.imageBase64}` } },
+            { type: "text", text: userText || "Baca foto/gambar terlampir." },
+            ...imgs.map((im) => ({
+              type: "image_url",
+              image_url: { url: `data:${im.mimeType || "image/jpeg"};base64,${im.base64}` },
+            })),
           ]
         : userText;
 
@@ -962,32 +1226,50 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     };
 
     // Send command through 9Router-style ordered provider failover chain
-    const sendCommand = useCallback(async ({ text, audioBase64, audioMimeType, imageObj }) => {
+    const sendCommand = useCallback(async ({ text, audioBase64, audioMimeType, imagesList }) => {
       if (!online) {
         setErrorMsg("Internet sedang putus. Asisten butuh koneksi sebentar — kasir manual tetap bisa dipakai normal.");
         return;
       }
+      stopSpeech();
+      setAttachMenuOpen(false);
       setErrorMsg("");
+      const imgs = Array.isArray(imagesList) ? imagesList.filter(Boolean).slice(0, 4) : [];
       const userBubble = {
         id: `u_${Date.now()}`,
         role: "user",
-        text: text || (audioBase64 ? "Perintah suara..." : "Foto dilampirkan"),
+        text: text || (audioBase64 ? "Perintah suara..." : imgs.length > 1 ? `${imgs.length} gambar dilampirkan` : "Gambar dilampirkan"),
         hasAudio: Boolean(audioBase64),
-        imageUrl: imageObj ? imageObj.dataUrl : null,
+        imageUrls: imgs.map((im) => im.dataUrl),
       };
       setMessages((prev) => [...prev, userBubble]);
       setInputText("");
-      setPendingImage(null);
+      setPendingImages([]);
       setOrbState("thinking");
 
       const ctx = api.getContextSnapshot ? api.getContextSnapshot(aliases, false) : {};
-      const history = messages.slice(-4).map((m) => ({ role: m.role, text: m.text || "" }));
+      const history = messages.slice(-6).map((m) => {
+        let histText = m.text || "";
+        if (m.role === "assistant" && Array.isArray(m.drafts) && m.drafts.length > 0) {
+          const draftNotes = m.drafts.map((d) => {
+            if (d.type === "purchase_stock" && Array.isArray(d.items)) {
+              const itemsDesc = d.items.map((it) => `${it.productName || it.spokenName} (${it.totalPcs || it.qty || 1} pcs, sub Rp${it.lineSubtotal || 0}${it.suggestedPrice ? `, jual Rp${it.suggestedPrice}` : ""})`).join("; ");
+              return `[Draft Belanja Stok (${d.status}) supplier=${d.supplierName || "-"} totalCost=Rp${d.totalCost || 0} items: ${itemsDesc}]`;
+            }
+            const itemNames = Array.isArray(d.items)
+              ? d.items.map((it) => `${it.productName || it.spokenName || "barang"}${it.productId ? ` [id:${it.productId}]` : ""} x${it.qty || 1}`).join(", ")
+              : "";
+            return `[Draft ${ActionLabel(d.type)} (${d.status}): ${d.summary || ""}${itemNames ? ` — item: ${itemNames}` : ""}${d.amount ? ` — ${fmtRp(d.amount)}` : ""}${d.productName ? ` — nama:${d.productName}, hpp:${d.hpp || 0}, stok:${d.stock || 0}, jual:${d.price || 0}` : ""}]`;
+          }).join(" ");
+          histText = `${histText} ${draftNotes}`.trim();
+        }
+        return { role: m.role, text: histText.slice(0, 900) };
+      });
       const payload = {
         text: text || "",
         audioBase64: audioBase64 || undefined,
         audioMimeType: audioMimeType || undefined,
-        imageBase64: imageObj ? imageObj.base64 : undefined,
-        imageMimeType: imageObj ? imageObj.mimeType : undefined,
+        images: imgs,
         history,
         ctx,
       };
@@ -1016,7 +1298,7 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
           setThinkingLabel(idx === 0 ? `Memproses (${prov.name.split(" ")[0]})...` : `Pindah otomatis ke ${prov.name}...`);
 
           const perCtrl = new AbortController();
-          const timeoutMs = audioBase64 || imageObj ? 18000 : 12000;
+          const timeoutMs = audioBase64 || imgs.length > 0 ? 22000 : 14000;
           const onMasterAbort = () => perCtrl.abort();
           masterCtrl.signal.addEventListener("abort", onMasterAbort, { once: true });
           const timer = setTimeout(() => perCtrl.abort(), timeoutMs);
@@ -1073,8 +1355,24 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
             const execRes = await executeAction(act, { transcript: data.transcript, source: "web" });
             autoResults.push({ ...act, ...execRes });
           } else {
+            const normalizedDraft = act.type === "purchase_stock"
+              ? {
+                  ...act,
+                  items: normalizePurchaseDraftItems(act.items),
+                  totalCost: Math.max(0, Math.round(Number(act.totalCost) || 0)),
+                }
+              : act.type === "create_product"
+                ? {
+                    ...act,
+                    productName: String(act.productName || act.summary || "").replace(/^(buat(lah|kan)?|membuat|tambah(kan)?)\s+(produk|barang)\s+/i, "").trim(),
+                    stock: Math.max(1, Math.round(Number(act.stock) || 1)),
+                    hpp: Math.max(0, Math.round(Number(act.hpp) || 0)),
+                    price: Math.max(0, Math.round(Number(act.price) || 0)),
+                    totalCost: Math.max(0, Math.round(Number(act.totalCost) || (Number(act.hpp) || 0) * Math.max(1, Math.round(Number(act.stock) || 1)))),
+                  }
+                : act;
             drafts.push({
-              ...act,
+              ...normalizedDraft,
               idx: i,
               status: "pending",
               locked: !isBos && isBossAction(act, ctx.wallets || []),
@@ -1083,15 +1381,20 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
         }
 
         let finalReply = data.replyText || "Siap!";
-        const infoReplies = autoResults.filter((r) => r.type === "check_info" && r.ok).map((r) => r.message);
+        const infoItems = autoResults.filter((r) => r.type === "check_info" && r.ok);
+        const blockedItems = autoResults.filter((r) => r.blocked);
+        const infoCards = infoItems.map((r) => r.card).filter(Boolean);
+        const infoReplies = infoItems.map((r) => r.message).filter(Boolean);
         if (infoReplies.length) finalReply = infoReplies.join("\n");
+        else if (blockedItems.length) finalReply = blockedItems[0].message || "Perlu izin/PIN Bos dulu untuk melihat data ini.";
 
         const assistantBubble = {
           id: msgId,
           role: "assistant",
           text: finalReply,
+          infoCards,
           clarifyQuestion: data.clarifyQuestion || "",
-          needsOwnerPin: Boolean(data.needsOwnerPin) || drafts.some((d) => d.locked),
+          needsOwnerPin: Boolean(data.needsOwnerPin) || drafts.some((d) => d.locked) || blockedItems.length > 0,
           autoResults,
           drafts,
           transcript: data.transcript || "",
@@ -1109,35 +1412,51 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       }
     }, [online, api, aliases, messages, providers, cooldowns, executeAction, isBos, speakReply]);
 
-    // Confirm a single draft card
+    // Confirm a single draft card (strict synchronous lock prevents double-tap duplicates!)
     const confirmDraft = async (msgId, draftIdx) => {
+      const lockKey = `${msgId}:${draftIdx}`;
+      if (savingDraftKeysRef.current[lockKey]) return;
       const targetMsg = messages.find((m) => m.id === msgId);
       if (!targetMsg) return;
       const draft = (targetMsg.drafts || []).find((d) => d.idx === draftIdx);
       if (!draft || draft.status !== "pending") return;
-      const res = await executeAction(draft, {
-        transcript: targetMsg.transcript,
-        source: "web",
-        updateSellPriceMap: priceUpdates[msgId] || {},
-      });
-      if (res.blocked) {
-        setErrorMsg(res.message);
-        return;
+
+      savingDraftKeysRef.current[lockKey] = true;
+      setSavingDraftKeys((prev) => ({ ...prev, [lockKey]: true }));
+      try {
+        const res = await executeAction(draft, {
+          transcript: targetMsg.transcript,
+          source: "web",
+          updateSellPriceMap: priceUpdates[msgId] || {},
+        });
+        if (res.blocked) {
+          setErrorMsg(res.message);
+          return;
+        }
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== msgId) return m;
+            return {
+              ...m,
+              drafts: m.drafts.map((d) =>
+                d.idx === draftIdx
+                  ? { ...d, status: res.ok ? "saved" : "pending", resultMsg: res.message, logId: res.logId }
+                  : d,
+              ),
+            };
+          }),
+        );
+        if (!res.ok) setErrorMsg(res.message);
+      } catch (e) {
+        setErrorMsg("Gagal menyimpan: " + (e && e.message ? e.message : "coba lagi sebentar."));
+      } finally {
+        delete savingDraftKeysRef.current[lockKey];
+        setSavingDraftKeys((prev) => {
+          const next = { ...prev };
+          delete next[lockKey];
+          return next;
+        });
       }
-      setMessages((prev) =>
-        prev.map((m) => {
-          if (m.id !== msgId) return m;
-          return {
-            ...m,
-            drafts: m.drafts.map((d) =>
-              d.idx === draftIdx
-                ? { ...d, status: res.ok ? "saved" : "pending", resultMsg: res.message, logId: res.logId }
-                : d,
-            ),
-          };
-        }),
-      );
-      if (!res.ok) setErrorMsg(res.message);
     };
 
     const confirmAllDrafts = async (msgId) => {
@@ -1148,6 +1467,18 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
           await confirmDraft(msgId, d.idx);
         }
       }
+    };
+
+    const patchDraft = (msgId, draftIdx, updater) => {
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== msgId) return m;
+          return {
+            ...m,
+            drafts: (m.drafts || []).map((d) => (d.idx === draftIdx ? updater(d) : d)),
+          };
+        }),
+      );
     };
 
     const cancelDraft = (msgId, draftIdx) => {
@@ -1193,21 +1524,34 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       }
     };
 
-    // Voice Input: Mode Cepat (live SpeechRecognition id-ID) + Mode Audio HD (MediaRecorder -> Gemini Transcribe)
-    const stopRecording = useCallback(() => {
-      if (recTimerRef.current) { clearInterval(recTimerRef.current); recTimerRef.current = null; }
+    useEffect(() => {
+      sendCommandRef.current = sendCommand;
+    }, [sendCommand]);
+
+    // Claude-style Continuous Voice Input: click once -> speak as long as you want -> tap Kirim or Batal (NO confusing timer!)
+    const finishRecording = useCallback((shouldDiscard) => {
+      userStoppedRecRef.current = true;
+      discardRecRef.current = Boolean(shouldDiscard);
       const srec = speechRecRef.current;
       if (srec) {
         try { srec.stop(); } catch (e) {}
-        speechRecRef.current = null;
-        setRecording(false);
+        if (shouldDiscard) {
+          speechRecRef.current = null;
+          speechTextRef.current = "";
+          finalTranscriptRef.current = "";
+          setInputText("");
+          setRecording(false);
+          setOrbState("idle");
+        }
         return;
       }
       const rec = mediaRecRef.current;
       if (rec && rec.state !== "inactive") {
         try { rec.stop(); } catch (e) {}
+      } else {
+        setRecording(false);
+        setOrbState("idle");
       }
-      setRecording(false);
     }, []);
 
     const toggleVoiceMode = () => {
@@ -1224,57 +1568,84 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
         return;
       }
       stopSpeech();
+      setAttachMenuOpen(false);
       setErrorMsg("");
+      userStoppedRecRef.current = false;
+      discardRecRef.current = false;
 
-      // Mode Cepat: live Indonesian SpeechRecognition -> shows words directly in box, ultra-fast & works with ALL routers!
+      // Mode Cepat: continuous Indonesian SpeechRecognition (like Claude voice — pause freely, send when YOU tap Kirim!)
       const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (voiceMode === "fast" && SpeechRec) {
         try {
           const rec = new SpeechRec();
           rec.lang = "id-ID";
           rec.interimResults = true;
-          rec.continuous = false;
+          rec.continuous = true;
           rec.maxAlternatives = 1;
-          speechTextRef.current = "";
+          finalTranscriptRef.current = inputText.trim() ? inputText.trim() + " " : "";
+          speechTextRef.current = finalTranscriptRef.current.trim();
           speechRecRef.current = rec;
+
           rec.onresult = (ev) => {
-            let transcript = "";
-            for (let i = 0; i < ev.results.length; i++) {
-              transcript += ev.results[i][0].transcript + " ";
+            if (discardRecRef.current) return;
+            let interim = "";
+            for (let i = ev.resultIndex; i < ev.results.length; i++) {
+              const seg = ev.results[i][0].transcript;
+              if (ev.results[i].isFinal) {
+                finalTranscriptRef.current = (finalTranscriptRef.current + seg + " ").replace(/\s+/g, " ");
+              } else {
+                interim += seg;
+              }
             }
-            const clean = transcript.trim();
-            speechTextRef.current = clean;
-            setInputText(clean);
+            const combined = (finalTranscriptRef.current + interim).replace(/\s+/g, " ").trim();
+            speechTextRef.current = combined;
+            setInputText(combined);
           };
           rec.onerror = (ev) => {
+            if (ev.error === "aborted" || discardRecRef.current) return;
             if (ev.error === "not-allowed") {
+              userStoppedRecRef.current = true;
               setErrorMsg("Izin mikrofon ditolak di browser ini.");
+              speechRecRef.current = null;
+              setRecording(false);
+              setOrbState("idle");
             } else if (ev.error === "no-speech") {
-              setErrorMsg("Suara belum terdengar. Coba bicara lebih jelas.");
+              // Ignore silent pauses while user is still thinking!
             } else {
+              userStoppedRecRef.current = true;
               setErrorMsg("Gagal menangkap suara. Coba ganti mode ke HD atau ketik.");
+              speechRecRef.current = null;
+              setRecording(false);
+              setOrbState("idle");
+            }
+          };
+          rec.onend = () => {
+            if (discardRecRef.current) {
+              speechRecRef.current = null;
+              setRecording(false);
+              setOrbState("idle");
+              return;
+            }
+            // Android Chrome sometimes auto-ends continuous recognition on long pauses — resume seamlessly until user taps Kirim/Batal!
+            if (!userStoppedRecRef.current && speechRecRef.current === rec) {
+              try {
+                rec.start();
+                return;
+              } catch (e) {}
             }
             speechRecRef.current = null;
             setRecording(false);
-            setOrbState("idle");
-            if (recTimerRef.current) { clearInterval(recTimerRef.current); recTimerRef.current = null; }
-          };
-          rec.onend = () => {
-            speechRecRef.current = null;
-            setRecording(false);
-            if (recTimerRef.current) { clearInterval(recTimerRef.current); recTimerRef.current = null; }
             const finalText = (speechTextRef.current || "").trim();
             speechTextRef.current = "";
-            if (finalText) {
-              sendCommand({ text: finalText, imageObj: pendingImage || undefined });
+            finalTranscriptRef.current = "";
+            if (finalText && sendCommandRef.current) {
+              sendCommandRef.current({ text: finalText, imagesList: pendingImagesRef.current });
             } else {
               setOrbState("idle");
             }
           };
           setRecording(true);
-          setRecordSec(0);
           setOrbState("listening");
-          recTimerRef.current = setInterval(() => setRecordSec((s) => s + 1), 1000);
           rec.start();
           return;
         } catch (e) {
@@ -1302,40 +1673,61 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
         rec.onstop = async () => {
           const tracks = mediaStreamRef.current ? mediaStreamRef.current.getTracks() : [];
           tracks.forEach((t) => { try { t.stop(); } catch (e) {} });
+          setRecording(false);
+          if (discardRecRef.current) {
+            mediaChunksRef.current = [];
+            setOrbState("idle");
+            return;
+          }
           const mime = rec.mimeType || preferredMime || "audio/webm";
           const blob = new Blob(mediaChunksRef.current, { type: mime });
-          if (blob.size < 600) {
+          if (blob.size < 1600) {
             setOrbState("idle");
-            setErrorMsg("Suara terlalu pendek. Coba tekan mic dan bicara jelas ya.");
+            setErrorMsg("Suara terlalu pendek atau belum masuk. Tekan mic, bicara jelas, lalu tekan Kirim ya.");
             return;
           }
           const b64 = await blobToBase64(blob);
-          await sendCommand({
-            text: inputText.trim() || undefined,
-            audioBase64: b64,
-            audioMimeType: mime,
-            imageObj: pendingImage || undefined,
-          });
+          if (sendCommandRef.current) {
+            await sendCommandRef.current({
+              text: inputText.trim() || undefined,
+              audioBase64: b64,
+              audioMimeType: mime,
+              imagesList: pendingImagesRef.current,
+            });
+          }
         };
-        rec.start();
+        try { rec.start(250); } catch (e) { rec.start(); }
         setRecording(true);
-        setRecordSec(0);
         setOrbState("listening");
-        recTimerRef.current = setInterval(() => setRecordSec((s) => s + 1), 1000);
       } catch (e) {
         setOrbState("idle");
         setErrorMsg("Izin mikrofon ditolak atau tidak tersedia di perangkat ini.");
       }
     };
 
-    const handlePickImage = async (file) => {
-      if (!file) return;
+    const handlePickImages = async (fileList) => {
+      const files = Array.from(fileList || []).filter((f) => f && ((f.type && f.type.startsWith("image/")) || /\.(jpe?g|png|webp|heic|heif)$/i.test(f.name || "")));
+      if (!files.length) return;
+      setAttachMenuOpen(false);
       try {
-        const compressed = await compressImageToBase64(file);
-        setPendingImage(compressed);
+        const room = Math.max(0, 4 - pendingImagesRef.current.length);
+        if (room <= 0) {
+          setErrorMsg("Maksimal 4 gambar dalam sekali kirim.");
+          return;
+        }
+        const batch = [];
+        for (const f of files.slice(0, room)) {
+          const compressed = await compressImageToBase64(f);
+          batch.push({
+            id: `img_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: f.name || "gambar.jpg",
+            ...compressed,
+          });
+        }
+        setPendingImages((prev) => prev.concat(batch).slice(0, 4));
         setErrorMsg("");
       } catch (e) {
-        setErrorMsg(e && e.message ? e.message : "Gagal memproses foto.");
+        setErrorMsg(e && e.message ? e.message : "Gagal memproses gambar.");
       }
     };
 
@@ -1386,10 +1778,32 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     const renderDraftCard = (msg, d) => {
       const isSaved = d.status === "saved";
       const isCancelled = d.status === "cancelled";
-      const showPriceJump = d.type === "purchase_stock" && Array.isArray(d.items)
-        ? d.items.filter((it) => {
-            const p = matchProduct(it.productName || it.spokenName, it.productId, productsList, aliases);
-            return p && p.hpp > 0 && it.unitCost > p.hpp * 1.05;
+      const inputMini = {
+        width: "100%",
+        boxSizing: "border-box",
+        border: "1px solid #CBD9D6",
+        borderRadius: 7,
+        padding: "5px 7px",
+        fontSize: 12,
+        background: "#fff",
+        color: "#1E2A2A",
+        outline: "none",
+      };
+
+      const isBatch = d.type === "purchase_stock" && Array.isArray(d.items);
+      const batchNorm = isBatch ? normalizePurchaseDraftItems(d.items) : [];
+      const batchAlloc = isBatch ? allocateBatchHppClient(batchNorm, d.totalCost) : null;
+      const isCreateSingle = d.type === "create_product";
+      const singleQty = isCreateSingle ? Math.max(1, Math.round(Number(d.stock) || 1)) : 1;
+      const singleTotalBuy = isCreateSingle ? Math.max(0, Math.round(Number(d.totalCost) || (Number(d.hpp) || 0) * singleQty)) : 0;
+      const singleHpp = isCreateSingle ? Math.round(singleTotalBuy / singleQty) : 0;
+      const singleSell = isCreateSingle ? Math.max(0, Math.round(Number(d.price) || 0)) : 0;
+
+      const showPriceJump = isBatch && batchAlloc
+        ? batchNorm.filter((it, idx) => {
+            const p = it.forceNew ? null : matchProduct(it.productName || it.spokenName, it.productId, productsList, aliases);
+            const hppBaru = batchAlloc.rows[idx] ? batchAlloc.rows[idx].hppPerPcs : 0;
+            return p && p.hpp > 0 && hppBaru > p.hpp * 1.05;
           })
         : [];
       return h(
@@ -1398,7 +1812,7 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
           key: d.idx,
           style: {
             marginTop: 8,
-            padding: "10px 12px",
+            padding: "10px 11px",
             borderRadius: 12,
             border: `1px solid ${isSaved ? "#86EFAC" : d.locked ? "#FCD34D" : "#D6E2DF"}`,
             background: isSaved ? "#F0FDF4" : isCancelled ? "#F3F4F6" : d.locked ? "#FFFBEB" : "#FFFFFF",
@@ -1406,15 +1820,310 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
           },
         },
         h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6 } },
-          h("span", { style: { fontSize: 11, fontWeight: 800, color: isSaved ? "#15803D" : d.locked ? "#92400E" : "#1F5E5B", textTransform: "uppercase", letterSpacing: 0.3 } }, ActionLabel(d.type)),
+          h("span", { style: { fontSize: 11, fontWeight: 800, color: isSaved ? "#15803D" : d.locked ? "#92400E" : "#1F5E5B", textTransform: "uppercase", letterSpacing: 0.3 } },
+            isBatch ? `Belanja & HPP (${batchNorm.length} item)` : ActionLabel(d.type),
+          ),
+          d.supplierName && isBatch ? h("span", { style: { fontSize: 10.5, fontWeight: 700, color: "#4B6361", background: "#EEF4F2", padding: "2px 7px", borderRadius: 99 } }, d.supplierName) : null,
           isSaved ? h("span", { style: { fontSize: 11, fontWeight: 700, color: "#15803D" } }, "Tersimpan") : null,
           isCancelled ? h("span", { style: { fontSize: 11, color: "#6B7280" } }, "Dibatalkan") : null,
         ),
-        h("div", { style: { fontSize: 13.5, fontWeight: 700, color: "#1E2A2A", marginTop: 4 } }, d.summary),
+        !isBatch && !isCreateSingle ? h("div", { style: { fontSize: 13.5, fontWeight: 700, color: "#1E2A2A", marginTop: 4 } }, d.summary) : null,
+
+        // === INTERACTIVE SHOPEE / BATCH HPP TABLE ===
+        isBatch && batchAlloc
+          ? h("div", { style: { marginTop: 8, display: "flex", flexDirection: "column", gap: 8 } },
+              batchNorm.map((it, ri) => {
+                const rowCalc = batchAlloc.rows[ri] || { totalPcs: 1, hppPerPcs: 0, allocatedTotal: 0, extraFeeShare: 0 };
+                const matched = it.forceNew ? null : matchProduct(it.productName || it.spokenName, it.productId, productsList, aliases);
+                const sellVal = Math.max(0, Math.round(Number(it.suggestedPrice) || 0));
+                const profitVal = sellVal - rowCalc.hppPerPcs;
+                return h("div", {
+                  key: it.rowId || ri,
+                  style: {
+                    background: "#F7FAF9",
+                    border: "1px solid #DDE7E4",
+                    borderRadius: 10,
+                    padding: "8px 9px",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                  },
+                },
+                  // Row 1: Editable name + badge + delete
+                  h("div", { style: { display: "flex", alignItems: "center", gap: 5 } },
+                    d.status === "pending"
+                      ? h("input", {
+                          type: "text",
+                          value: it.productName || "",
+                          "aria-label": "Nama produk",
+                          placeholder: "Nama produk",
+                          onChange: (e) => {
+                            const val = e.target.value;
+                            patchDraft(msg.id, d.idx, (cur) => ({
+                              ...cur,
+                              items: normalizePurchaseDraftItems(cur.items).map((x, ix) => (ix === ri ? { ...x, productName: val, spokenName: val } : x)),
+                            }));
+                          },
+                          style: { ...inputMini, fontWeight: 700, flex: 1, minWidth: 0 },
+                        })
+                      : h("div", { style: { flex: 1, minWidth: 0 } },
+                          h("div", { style: { fontWeight: 700, fontSize: 12.5 } }, it.productName),
+                          it.shopName ? h("div", { style: { fontSize: 10, color: "#64748B", marginTop: 1 } }, it.shopName) : null,
+                        ),
+                    h("span", {
+                      style: {
+                        fontSize: 9.5,
+                        fontWeight: 800,
+                        padding: "2px 6px",
+                        borderRadius: 99,
+                        whiteSpace: "nowrap",
+                        background: matched ? "#DCFCE7" : "#FEF3C7",
+                        color: matched ? "#166534" : "#92400E",
+                      },
+                    }, matched ? "Stok +" : "Baru"),
+                    d.status === "pending" && batchNorm.length > 1
+                      ? h("button", {
+                          type: "button",
+                          "aria-label": "Hapus baris",
+                          onClick: () => patchDraft(msg.id, d.idx, (cur) => ({
+                            ...cur,
+                            items: normalizePurchaseDraftItems(cur.items).filter((_, ix) => ix !== ri),
+                          })),
+                          style: { border: "none", background: "#FEE2E2", color: "#B91C1C", borderRadius: 6, width: 22, height: 22, fontWeight: 800, cursor: "pointer", flexShrink: 0 },
+                        }, "×")
+                      : null,
+                  ),
+                  // Row 2: Pcs | Subtotal (Rp) | Harga Jual (Rp)
+                  h("div", { style: { display: "grid", gridTemplateColumns: "62px 1fr 1fr", gap: 6 } },
+                    h("label", { style: { display: "flex", flexDirection: "column", gap: 2, fontSize: 10, color: "#64748B", fontWeight: 700 } },
+                      "Pcs",
+                      d.status === "pending"
+                        ? h("input", {
+                            type: "number",
+                            min: 1,
+                            inputMode: "numeric",
+                            value: it.totalPcs || "",
+                            onChange: (e) => {
+                              const n = Math.max(1, Math.round(Number(e.target.value) || 1));
+                              patchDraft(msg.id, d.idx, (cur) => ({
+                                ...cur,
+                                items: normalizePurchaseDraftItems(cur.items).map((x, ix) => (ix === ri ? { ...x, totalPcs: n } : x)),
+                              }));
+                            },
+                            style: { ...inputMini, textAlign: "center", fontWeight: 700, fontVariantNumeric: "tabular-nums" },
+                          })
+                        : h("span", { style: { fontSize: 12, color: "#1E2A2A", fontWeight: 700 } }, `${rowCalc.totalPcs}`),
+                    ),
+                    h("label", { style: { display: "flex", flexDirection: "column", gap: 2, fontSize: 10, color: "#64748B", fontWeight: 700 } },
+                      "Subtotal Rp",
+                      d.status === "pending"
+                        ? h("input", {
+                            type: "number",
+                            min: 0,
+                            inputMode: "numeric",
+                            value: it.lineSubtotal || "",
+                            placeholder: "0",
+                            onChange: (e) => {
+                              const n = Math.max(0, Math.round(Number(e.target.value) || 0));
+                              patchDraft(msg.id, d.idx, (cur) => ({
+                                ...cur,
+                                items: normalizePurchaseDraftItems(cur.items).map((x, ix) => (ix === ri ? { ...x, lineSubtotal: n } : x)),
+                              }));
+                            },
+                            style: { ...inputMini, fontVariantNumeric: "tabular-nums" },
+                          })
+                        : h("span", { style: { fontSize: 12, color: "#1E2A2A", fontWeight: 700 } }, fmtRp(it.lineSubtotal)),
+                    ),
+                    h("label", { style: { display: "flex", flexDirection: "column", gap: 2, fontSize: 10, color: "#64748B", fontWeight: 700 } },
+                      "Jual Rp",
+                      d.status === "pending"
+                        ? h("input", {
+                            type: "number",
+                            min: 0,
+                            inputMode: "numeric",
+                            value: it.suggestedPrice || "",
+                            placeholder: matched ? String(matched.price || 0) : "Opsional",
+                            onChange: (e) => {
+                              const n = Math.max(0, Math.round(Number(e.target.value) || 0));
+                              patchDraft(msg.id, d.idx, (cur) => ({
+                                ...cur,
+                                items: normalizePurchaseDraftItems(cur.items).map((x, ix) => (ix === ri ? { ...x, suggestedPrice: n } : x)),
+                              }));
+                            },
+                            style: { ...inputMini, fontVariantNumeric: "tabular-nums" },
+                          })
+                        : h("span", { style: { fontSize: 12, color: "#1E2A2A", fontWeight: 700 } }, sellVal > 0 ? fmtRp(sellVal) : "-"),
+                    ),
+                  ),
+                  // Row 3: Live calculated HPP/pcs & margin
+                  h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5, paddingTop: 2, flexWrap: "wrap", gap: 4 } },
+                    h("span", { className: "notranslate", translate: "no", style: { background: "#E8F3F1", color: "#123D3B", padding: "2px 8px", borderRadius: 99, fontWeight: 800, fontVariantNumeric: "tabular-nums" } },
+                      `HPP: ${fmtRp(rowCalc.hppPerPcs)} /pcs`,
+                    ),
+                    rowCalc.extraFeeShare !== 0
+                      ? h("span", { className: "notranslate", translate: "no", style: { fontSize: 10.5, color: "#64748B", fontVariantNumeric: "tabular-nums" } },
+                          `${rowCalc.extraFeeShare > 0 ? "+" : ""}${fmtRp(rowCalc.extraFeeShare)} ongkir/selisih`,
+                        )
+                      : null,
+                    sellVal > 0
+                      ? h("span", { className: "notranslate", translate: "no", style: { fontSize: 11, fontWeight: 800, color: profitVal >= 0 ? "#15803D" : "#B91C1C", fontVariantNumeric: "tabular-nums" } },
+                          `${profitVal >= 0 ? "Untung" : "Rugi"} ${fmtRp(profitVal)}/pcs`,
+                        )
+                      : null,
+                  ),
+                );
+              }),
+              // Add row + Editable Grand Total Summary Bar
+              d.status === "pending"
+                ? h("button", {
+                    type: "button",
+                    onClick: () => patchDraft(msg.id, d.idx, (cur) => ({
+                      ...cur,
+                      items: [
+                        ...normalizePurchaseDraftItems(cur.items),
+                        { rowId: `row_${Date.now()}`, productName: "", spokenName: "", qty: 1, isiPcs: 1, totalPcs: 1, lineSubtotal: 0, suggestedPrice: 0 },
+                      ],
+                    })),
+                    style: { alignSelf: "flex-start", border: "1px dashed #94A3B8", background: "#fff", color: "#1F5E5B", borderRadius: 8, padding: "4px 10px", fontSize: 11.5, fontWeight: 700, cursor: "pointer" },
+                  }, "+ Tambah Baris")
+                : null,
+              h("div", { style: { background: "#EEF4F2", borderRadius: 10, padding: "8px 10px", display: "flex", flexDirection: "column", gap: 5 } },
+                d.status === "pending"
+                  ? h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 11.5 } },
+                      h("span", { style: { color: "#4B6361", fontWeight: 600, whiteSpace: "nowrap" } }, "Toko / Supplier"),
+                      h("input", {
+                        type: "text",
+                        value: d.supplierName || "",
+                        "aria-label": "Nama toko atau supplier",
+                        placeholder: "Mis. Shopee / Toko Grosir",
+                        onChange: (e) => {
+                          const val = e.target.value;
+                          patchDraft(msg.id, d.idx, (cur) => ({ ...cur, supplierName: val }));
+                        },
+                        style: { ...inputMini, width: 155, textAlign: "right", fontWeight: 700 },
+                      }),
+                    )
+                  : null,
+                h("div", { style: { display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "#4B6361" } },
+                  h("span", null, "Subtotal barang"),
+                  h("span", { className: "notranslate", translate: "no", style: { fontWeight: 700, fontVariantNumeric: "tabular-nums" } }, fmtRp(batchAlloc.rawSubtotal)),
+                ),
+                h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12 } },
+                  h("span", { style: { fontWeight: 800, color: "#123D3B" } }, "Total Nota / Shopee"),
+                  d.status === "pending"
+                    ? h("input", {
+                        type: "number",
+                        min: 0,
+                        inputMode: "numeric",
+                        value: d.totalCost || "",
+                        placeholder: String(batchAlloc.rawSubtotal || 0),
+                        onChange: (e) => {
+                          const n = Math.max(0, Math.round(Number(e.target.value) || 0));
+                          patchDraft(msg.id, d.idx, (cur) => ({ ...cur, totalCost: n }));
+                        },
+                        style: { ...inputMini, width: 122, textAlign: "right", fontWeight: 800, color: "#123D3B", fontVariantNumeric: "tabular-nums" },
+                      })
+                    : h("span", { className: "notranslate", translate: "no", style: { fontWeight: 800, color: "#123D3B", fontVariantNumeric: "tabular-nums" } }, fmtRp(batchAlloc.effectiveTotal)),
+                ),
+                batchAlloc.extraFee !== 0
+                  ? h("div", { style: { fontSize: 10.5, color: batchAlloc.extraFee > 0 ? "#92400E" : "#15803D", fontWeight: 600 } },
+                      batchAlloc.extraFee > 0
+                        ? `Selisih ongkir/biaya ${fmtRp(batchAlloc.extraFee)} otomatis dibagi rata ke HPP/pcs.`
+                        : `Diskon/potongan ${fmtRp(Math.abs(batchAlloc.extraFee))} otomatis mengurangi HPP/pcs.`,
+                    )
+                  : null,
+              ),
+            )
+          : null,
+
+        // === INTERACTIVE SINGLE CREATE PRODUCT CARD ===
+        isCreateSingle
+          ? h("div", { style: { marginTop: 8, display: "flex", flexDirection: "column", gap: 6, background: "#F7FAF9", border: "1px solid #DDE7E4", borderRadius: 10, padding: "8px 9px" } },
+              d.status === "pending"
+                ? h("input", {
+                    type: "text",
+                    value: d.productName || "",
+                    placeholder: "Nama produk",
+                    onChange: (e) => patchDraft(msg.id, d.idx, (cur) => ({ ...cur, productName: e.target.value })),
+                    style: { ...inputMini, fontWeight: 700 },
+                  })
+                : h("div", { style: { fontWeight: 700, fontSize: 13 } }, d.productName),
+              h("div", { style: { display: "grid", gridTemplateColumns: "62px 1fr 1fr", gap: 6 } },
+                h("label", { style: { display: "flex", flexDirection: "column", gap: 2, fontSize: 10, color: "#64748B", fontWeight: 700 } },
+                  "Pcs",
+                  d.status === "pending"
+                    ? h("input", {
+                        type: "number", min: 1, inputMode: "numeric",
+                        value: d.stock || "",
+                        onChange: (e) => patchDraft(msg.id, d.idx, (cur) => ({ ...cur, stock: Math.max(1, Math.round(Number(e.target.value) || 1)) })),
+                        style: { ...inputMini, textAlign: "center", fontWeight: 700 },
+                      })
+                    : h("span", { style: { fontSize: 12, fontWeight: 700, color: "#1E2A2A" } }, `${singleQty}`),
+                ),
+                h("label", { style: { display: "flex", flexDirection: "column", gap: 2, fontSize: 10, color: "#64748B", fontWeight: 700 } },
+                  "Total Beli Rp",
+                  d.status === "pending"
+                    ? h("input", {
+                        type: "number", min: 0, inputMode: "numeric",
+                        value: d.totalCost || "",
+                        onChange: (e) => patchDraft(msg.id, d.idx, (cur) => ({ ...cur, totalCost: Math.max(0, Math.round(Number(e.target.value) || 0)) })),
+                        style: { ...inputMini },
+                      })
+                    : h("span", { style: { fontSize: 12, fontWeight: 700, color: "#1E2A2A" } }, fmtRp(singleTotalBuy)),
+                ),
+                h("label", { style: { display: "flex", flexDirection: "column", gap: 2, fontSize: 10, color: "#64748B", fontWeight: 700 } },
+                  "Jual Rp",
+                  d.status === "pending"
+                    ? h("input", {
+                        type: "number", min: 0, inputMode: "numeric",
+                        value: d.price || "",
+                        placeholder: "Opsional",
+                        onChange: (e) => patchDraft(msg.id, d.idx, (cur) => ({ ...cur, price: Math.max(0, Math.round(Number(e.target.value) || 0)) })),
+                        style: { ...inputMini },
+                      })
+                    : h("span", { style: { fontSize: 12, fontWeight: 700, color: "#1E2A2A" } }, singleSell > 0 ? fmtRp(singleSell) : "-"),
+                ),
+              ),
+              h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11.5 } },
+                h("span", { className: "notranslate", translate: "no", style: { background: "#E8F3F1", color: "#123D3B", padding: "2px 8px", borderRadius: 99, fontWeight: 800 } },
+                  `HPP: ${fmtRp(singleHpp)} /pcs`,
+                ),
+                singleSell > 0
+                  ? h("span", { className: "notranslate", translate: "no", style: { fontWeight: 800, color: singleSell >= singleHpp ? "#15803D" : "#B91C1C" } },
+                      `${singleSell >= singleHpp ? "Untung" : "Rugi"} ${fmtRp(singleSell - singleHpp)}/pcs`,
+                    )
+                  : null,
+              ),
+            )
+          : null,
+
+        d.type === "record_pribadi" && Array.isArray(d.items) && d.items.length > 0
+          ? h("div", { style: { marginTop: 6, padding: "6px 8px", borderRadius: 8, background: "#F3F7F6", fontSize: 11.5, color: "#334745", display: "flex", flexDirection: "column", gap: 3 } },
+              d.items.map((it, k) => {
+                const p = matchProduct(it.productName || it.spokenName, it.productId, productsList, aliases);
+                const qty = Math.max(1, Math.round(Number(it.qty) || 1));
+                const price = p ? Number(p.price) || 0 : 0;
+                const hpp = p ? Number(p.hpp) || 0 : 0;
+                return h("div", { key: k, style: { display: "flex", justifyContent: "space-between", gap: 8 } },
+                  h("span", { style: { fontWeight: 600 } }, p ? `${p.name} ×${qty}` : `${it.spokenName || it.productName || "Barang"} ×${qty} (belum cocok)`),
+                  p ? h("span", { style: { color: "#1F5E5B", fontWeight: 700, whiteSpace: "nowrap" } }, `${fmtRp(price * qty)}${isBos && hpp > 0 ? ` · HPP ${fmtRp(hpp)}` : ""}`) : null,
+                );
+              }),
+              d.penerima ? h("div", { style: { fontSize: 11, color: "#556664", marginTop: 2 } }, `Penerima: ${d.penerima}`) : null,
+            )
+          : null,
+        d.type === "add_wallet_tx" && (Number(d.amount) > 0 || d.walletName || d.kind)
+          ? h("div", { style: { marginTop: 6, padding: "6px 8px", borderRadius: 8, background: "#F3F7F6", fontSize: 11.5, color: "#334745", display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 6 } },
+              h("span", { style: { fontWeight: 700, color: d.kind === "masuk" ? "#15803D" : d.kind === "transfer" ? "#1D4ED8" : "#B91C1C" } },
+                `${d.kind === "masuk" ? "Masuk" : d.kind === "transfer" ? "Transfer" : "Keluar"} · ${d.pocket === "saldo" ? "Saldo" : "Tunai"}${d.walletName ? ` · ${d.walletName}` : ""}`,
+              ),
+              Number(d.amount) > 0 ? h("span", { style: { fontWeight: 800, color: "#123D3B" } }, fmtRp(d.amount)) : null,
+            )
+          : null,
         (d.cashBreakdown || d.digitalBreakdown) ? h("div", { style: { fontSize: 11.5, color: "#4B6361", marginTop: 3 } },
           [d.cashBreakdown ? `Tunai: ${d.cashBreakdown}` : "", d.digitalBreakdown ? `Digital: ${d.digitalBreakdown}` : ""].filter(Boolean).join(" • "),
         ) : null,
-        showPriceJump.length > 0 && d.status === "pending" ? h("div", { style: { marginTop: 6, padding: "6px 8px", borderRadius: 8, background: "#FEF3C7", fontSize: 11.5, color: "#92400E" } },
+        showPriceJump.length > 0 && d.status === "pending" && !isBatch ? h("div", { style: { marginTop: 6, padding: "6px 8px", borderRadius: 8, background: "#FEF3C7", fontSize: 11.5, color: "#92400E" } },
           showPriceJump.map((it, k) => {
             const p = matchProduct(it.productName || it.spokenName, it.productId, productsList, aliases);
             const pct = Math.round(((it.unitCost - p.hpp) / p.hpp) * 100);
@@ -1432,7 +2141,7 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
             );
           }),
         ) : null,
-        d.resultMsg ? h("div", { style: { fontSize: 11.5, color: "#4B6361", marginTop: 4 } }, d.resultMsg) : null,
+        d.resultMsg ? h("div", { style: { fontSize: 11.5, color: "#166534", fontWeight: 700, marginTop: 6 } }, d.resultMsg) : null,
         d.status === "pending"
           ? h("div", { style: { display: "flex", gap: 6, marginTop: 8 } },
               d.locked
@@ -1443,13 +2152,26 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
                   }, "Buka Mode Bos (PIN)")
                 : h("button", {
                     type: "button",
+                    disabled: Boolean(savingDraftKeys[`${msg.id}:${d.idx}`]),
                     onClick: () => confirmDraft(msg.id, d.idx),
-                    style: { flex: 1, padding: "7px 10px", borderRadius: 8, border: "none", background: "#1F5E5B", color: "#fff", fontSize: 12.5, fontWeight: 700, cursor: "pointer" },
-                  }, "Simpan"),
+                    style: {
+                      flex: 1,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: "none",
+                      background: savingDraftKeys[`${msg.id}:${d.idx}`] ? "#64748B" : "#1F5E5B",
+                      color: "#fff",
+                      fontSize: 12.5,
+                      fontWeight: 800,
+                      cursor: savingDraftKeys[`${msg.id}:${d.idx}`] ? "not-allowed" : "pointer",
+                      opacity: savingDraftKeys[`${msg.id}:${d.idx}`] ? 0.85 : 1,
+                    },
+                  }, savingDraftKeys[`${msg.id}:${d.idx}`] ? "Menyimpan..." : (isBatch ? `Simpan Semua (${batchNorm.length} item)` : "Simpan")),
               h("button", {
                 type: "button",
+                disabled: Boolean(savingDraftKeys[`${msg.id}:${d.idx}`]),
                 onClick: () => cancelDraft(msg.id, d.idx),
-                style: { padding: "7px 12px", borderRadius: 8, border: "1px solid #D6E2DF", background: "#fff", color: "#4B6361", fontSize: 12.5, fontWeight: 600, cursor: "pointer" },
+                style: { padding: "8px 12px", borderRadius: 8, border: "1px solid #D6E2DF", background: "#fff", color: "#4B6361", fontSize: 12.5, fontWeight: 600, cursor: savingDraftKeys[`${msg.id}:${d.idx}`] ? "not-allowed" : "pointer", opacity: savingDraftKeys[`${msg.id}:${d.idx}`] ? 0.5 : 1 },
               }, "Batal"),
             )
           : null,
@@ -1459,13 +2181,13 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
     return h(
       React.Fragment,
       null,
-      // Undo toast (10s)
-      undoToast
+      // Undo toast (10s) — positioned safely below header when drawer is closed, or cleanly above composer when drawer is open
+      undoToast && !open
         ? h("div", {
             className: "aw-ai-slide",
             style: {
               position: "fixed",
-              bottom: open ? (isNarrow ? "87vh" : 20) : orbPos.bottom + 72,
+              bottom: orbPos.bottom + 72,
               left: "50%",
               transform: "translateX(-50%)",
               zIndex: 320,
@@ -1541,7 +2263,8 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
       open
         ? h("div", {
             "data-testid": "ai-assistant-drawer",
-            className: "aw-ai-slide",
+            className: "aw-ai-slide notranslate",
+            translate: "no",
             style: {
               position: "fixed",
               right: isNarrow ? 0 : 18,
@@ -1582,17 +2305,24 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
               ),
               h("button", {
                 type: "button",
-                onClick: toggleMute,
-                "aria-label": muted ? "Aktifkan suara balasan" : "Matikan suara balasan",
-                title: muted ? "Suara balasan mati" : "Suara balasan aktif",
+                onClick: cycleTtsMode,
+                "aria-label": "Ganti mode suara balasan",
+                title: ttsMode === "natural" ? "Suara Natural aktif (klik untuk Suara HP / Hening)" : ttsMode === "device" ? "Suara HP aktif (klik untuk Hening)" : "Suara balasan hening (klik untuk aktifkan)",
                 style: {
-                  border: "1px solid rgba(255,255,255,0.28)", background: muted ? "rgba(0,0,0,0.22)" : "rgba(255,255,255,0.16)",
-                  color: "#fff", borderRadius: 8, padding: "5px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer",
+                  border: "1px solid rgba(255,255,255,0.28)",
+                  background: ttsMode === "off" ? "rgba(0,0,0,0.26)" : ttsMode === "device" ? "rgba(245,158,11,0.32)" : "rgba(255,255,255,0.18)",
+                  color: "#fff",
+                  borderRadius: 8,
+                  padding: "5px 8px",
+                  fontSize: 11,
+                  fontWeight: 700,
+                  cursor: "pointer",
+                  whiteSpace: "nowrap",
                 },
-              }, muted ? "Mute" : "Suara"),
+              }, ttsMode === "natural" ? "Suara" : ttsMode === "device" ? "Suara HP" : "Hening"),
               h("button", {
                 type: "button",
-                onClick: () => { stopSpeech(); if (recording) stopRecording(); setOpen(false); },
+                onClick: () => { stopSpeech(); if (recording) finishRecording(true); setAttachMenuOpen(false); setOpen(false); },
                 "aria-label": "Tutup asisten",
                 style: { border: "none", background: "rgba(255,255,255,0.14)", color: "#fff", borderRadius: "50%", width: 32, height: 32, fontSize: 16, fontWeight: 700, cursor: "pointer" },
               }, "×"),
@@ -1639,11 +2369,17 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
                 : null,
             ),
 
-            // Error notice
+            // Error & TTS quota notice
             errorMsg
               ? h("div", { style: { background: "#FEF2F2", color: "#991B1B", borderBottom: "1px solid #FECACA", padding: "7px 12px", fontSize: 12, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexShrink: 0 } },
                   h("span", null, errorMsg),
                   h("button", { type: "button", onClick: () => setErrorMsg(""), style: { border: "none", background: "none", color: "#991B1B", fontWeight: 800, cursor: "pointer" } }, "×"),
+                )
+              : null,
+            ttsNotice && ttsMode === "natural"
+              ? h("div", { style: { background: "#FFFBEB", color: "#92400E", borderBottom: "1px solid #FDE68A", padding: "6px 12px", fontSize: 11.5, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexShrink: 0 } },
+                  h("span", null, ttsNotice),
+                  h("button", { type: "button", onClick: () => setTtsNotice(""), style: { border: "none", background: "none", color: "#92400E", fontWeight: 800, cursor: "pointer" } }, "×"),
                 )
               : null,
 
@@ -1674,9 +2410,9 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
                             ),
                             h("button", {
                               type: "button",
-                              onClick: () => fileInputRef.current && fileInputRef.current.click(),
+                              onClick: () => galleryInputRef.current && galleryInputRef.current.click(),
                               style: { padding: "6px 10px", borderRadius: 999, border: "1px solid #F59E0B", background: "#FFFBEB", color: "#92400E", fontSize: 12, fontWeight: 700, cursor: "pointer" },
-                            }, "Foto Nota / Barang"),
+                            }, "Galeri / Foto Nota"),
                           ),
                         )
                       : null,
@@ -1684,12 +2420,106 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
                     messages.map((m) =>
                       m.role === "user"
                         ? h("div", { key: m.id, style: { alignSelf: "flex-end", maxWidth: "85%", background: "#1F5E5B", color: "#fff", borderRadius: "14px 14px 4px 14px", padding: "8px 12px", fontSize: 13, lineHeight: 1.45 } },
-                            m.imageUrl ? h("img", { src: m.imageUrl, alt: "Foto", style: { width: "100%", maxHeight: 160, objectFit: "cover", borderRadius: 8, marginBottom: 6 } }) : null,
+                            (m.imageUrls && m.imageUrls.length > 0)
+                              ? h("div", { style: { display: "flex", flexWrap: "wrap", gap: 5, marginBottom: 6 } },
+                                  m.imageUrls.map((u, k) =>
+                                    h("img", { key: k, src: u, alt: "Lampiran", style: { width: m.imageUrls.length === 1 ? "100%" : 72, height: m.imageUrls.length === 1 ? "auto" : 72, maxHeight: m.imageUrls.length === 1 ? 220 : 72, objectFit: m.imageUrls.length === 1 ? "contain" : "cover", background: m.imageUrls.length === 1 ? "rgba(0,0,0,0.22)" : "transparent", borderRadius: 8 } }),
+                                  ),
+                                )
+                              : m.imageUrl
+                                ? h("img", { src: m.imageUrl, alt: "Foto", style: { width: "100%", maxHeight: 220, objectFit: "contain", background: "rgba(0,0,0,0.22)", borderRadius: 8, marginBottom: 6 } })
+                                : null,
                             m.hasAudio ? h("span", { style: { fontSize: 10.5, background: "rgba(255,255,255,0.2)", padding: "1px 6px", borderRadius: 99, marginRight: 6, fontWeight: 700 } }, "SUARA") : null,
                             m.text,
                           )
-                        : h("div", { key: m.id, style: { alignSelf: "flex-start", maxWidth: "94%", width: (m.drafts && m.drafts.length) ? "94%" : "auto", background: "#fff", color: "#1E2A2A", border: "1px solid #DCE5E2", borderRadius: "14px 14px 14px 4px", padding: "9px 12px", fontSize: 13, lineHeight: 1.45 } },
-                            h("div", { style: { whiteSpace: "pre-line" } }, m.text),
+                        : h("div", { key: m.id, style: { alignSelf: "flex-start", maxWidth: "95%", width: ((m.drafts && m.drafts.length) || (m.infoCards && m.infoCards.length)) ? "95%" : "auto", background: "#fff", color: "#1E2A2A", border: "1px solid #DCE5E2", borderRadius: "14px 14px 14px 4px", padding: "10px 12px", fontSize: 13, lineHeight: 1.45 } },
+                            (m.infoCards && m.infoCards.length > 0)
+                              ? m.infoCards.map((card, ci) => {
+                                  const badgeStyle = (tone) => {
+                                    if (tone === "danger") return { background: "#FEE2E2", color: "#B91C1C" };
+                                    if (tone === "warn") return { background: "#FEF3C7", color: "#92400E" };
+                                    if (tone === "ok") return { background: "#DCFCE7", color: "#166534" };
+                                    return { background: "#E8F3F1", color: "#1F5E5B" };
+                                  };
+                                  const renderRow = (r, ri, isLast) => h("div", {
+                                    key: ri,
+                                    style: {
+                                      display: "flex",
+                                      justifyContent: "space-between",
+                                      alignItems: r.sub ? "flex-start" : "center",
+                                      gap: 10,
+                                      padding: "7px 0",
+                                      borderBottom: isLast ? "none" : "1px solid #EDF2F0",
+                                    },
+                                  },
+                                    h("div", { style: { minWidth: 0, flex: 1 } },
+                                      h("div", { style: { fontSize: 12.5, fontWeight: 600, color: "#1E2A2A", lineHeight: 1.3 } }, r.label),
+                                      r.sub ? h("div", { style: { fontSize: 11, color: "#64748B", marginTop: 2 } }, r.sub) : null,
+                                    ),
+                                    r.value
+                                      ? (r.tone === "danger" || r.tone === "warn" || r.tone === "ok") && card.kind !== "wallets"
+                                        ? h("span", { style: { ...badgeStyle(r.tone), padding: "2px 8px", borderRadius: 999, fontSize: 11, fontWeight: 800, whiteSpace: "nowrap", flexShrink: 0 } }, r.value)
+                                        : h("span", { className: "notranslate", translate: "no", style: { fontSize: 12.5, fontWeight: 800, color: r.tone === "danger" ? "#B91C1C" : "#123D3B", whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums", flexShrink: 0 } }, r.value)
+                                      : null,
+                                  );
+                                  return h("div", { key: ci, style: { marginTop: ci > 0 ? 10 : 0 } },
+                                    // Header
+                                    h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, paddingBottom: 7, borderBottom: "1px solid #DCE5E2" } },
+                                      h("div", null,
+                                        h("div", { style: { fontSize: 13.5, fontWeight: 800, color: "#123D3B" } }, card.title),
+                                        card.subtitle ? h("div", { style: { fontSize: 11, color: "#64748B", marginTop: 1 } }, card.subtitle) : null,
+                                      ),
+                                      card.badge ? h("span", { className: "notranslate", translate: "no", style: { background: "#E8F3F1", color: "#1F5E5B", padding: "3px 9px", borderRadius: 999, fontSize: 11.5, fontWeight: 800, whiteSpace: "nowrap", fontVariantNumeric: "tabular-nums" } }, card.badge) : null,
+                                    ),
+                                    // Single-wallet highlight total
+                                    card.total
+                                      ? h("div", { className: "notranslate", translate: "no", style: { fontSize: 22, fontWeight: 800, color: card.totalNeg ? "#B91C1C" : "#123D3B", marginTop: 8, fontVariantNumeric: "tabular-nums" } }, card.total)
+                                      : null,
+                                    // Simple OK message
+                                    card.message ? h("div", { style: { fontSize: 12.5, color: "#334745", marginTop: 6 } }, card.message) : null,
+                                    // KPI 2x2 grid
+                                    Array.isArray(card.kpis) && card.kpis.length > 0
+                                      ? h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, marginTop: 8 } },
+                                          card.kpis.map((kp, ki) =>
+                                            h("div", { key: ki, style: { background: "#F4F8F7", border: "1px solid #E3ECE9", borderRadius: 9, padding: "7px 9px" } },
+                                              h("div", { style: { fontSize: 10.5, color: "#64748B", fontWeight: 600 } }, kp.label),
+                                              h("div", { className: "notranslate", translate: "no", style: { fontSize: 12.5, fontWeight: 800, color: kp.neg ? "#B91C1C" : "#123D3B", marginTop: 2, fontVariantNumeric: "tabular-nums" } }, kp.value),
+                                            ),
+                                          ),
+                                        )
+                                      : null,
+                                    // Sections (e.g. Masuk dalam Total / Di luar Total)
+                                    Array.isArray(card.sections)
+                                      ? card.sections.map((sec, si) =>
+                                          h("div", { key: si, style: { marginTop: 9 } },
+                                            h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 10.5, fontWeight: 800, color: "#64748B", textTransform: "uppercase", letterSpacing: 0.35, paddingBottom: 3, borderBottom: "1px solid #E3ECE9" } },
+                                              h("span", null, sec.heading),
+                                              sec.right ? h("span", { className: "notranslate", translate: "no", style: { color: "#123D3B", fontVariantNumeric: "tabular-nums" } }, sec.right) : null,
+                                            ),
+                                            (sec.rows || []).map((r, ri) => renderRow(r, ri, ri === sec.rows.length - 1)),
+                                          ),
+                                        )
+                                      : null,
+                                    // Flat rows
+                                    Array.isArray(card.rows) && card.rows.length > 0
+                                      ? h("div", { style: { marginTop: 4 } },
+                                          card.rows.map((r, ri) => renderRow(r, ri, ri === card.rows.length - 1)),
+                                        )
+                                      : null,
+                                  );
+                                })
+                              : (() => {
+                                  const raw = String(m.text || "");
+                                  const parts = raw.split(/\r?\n|\s+•\s+/).map((s) => s.trim()).filter(Boolean);
+                                  if (parts.length <= 1) return h("div", null, raw);
+                                  return h("div", { style: { display: "flex", flexDirection: "column", gap: 4 } },
+                                    parts.map((ln, li) =>
+                                      h("div", { key: li, style: { fontSize: 12.5, lineHeight: 1.4, fontWeight: li === 0 && ln.endsWith(":") ? 700 : 400 } },
+                                        ln.startsWith("•") ? ln : (li > 0 && raw.includes("•") ? `• ${ln}` : ln),
+                                      ),
+                                    ),
+                                  );
+                                })(),
                             m.clarifyQuestion
                               ? h("div", { style: { marginTop: 6, fontSize: 12, background: "#FFFBEB", color: "#92400E", padding: "6px 8px", borderRadius: 8 } }, m.clarifyQuestion)
                               : null,
@@ -1707,12 +2537,15 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
                               ),
                             ),
                             (m.drafts || []).map((d) => renderDraftCard(m, d)),
-                            (m.metaProvider || m.metaLatencyMs > 0)
-                              ? h("div", { style: { marginTop: 6, fontSize: 10.5, color: "#64748B", display: "flex", alignItems: "center", gap: 6 } },
-                                  m.metaProvider ? h("span", { style: { background: "#F1F5F4", color: "#1F5E5B", padding: "1px 6px", borderRadius: 99, fontWeight: 700 } }, m.metaProvider) : null,
-                                  m.metaLatencyMs > 0 ? h("span", null, `${(m.metaLatencyMs / 1000).toFixed(1)}d`) : null,
-                                )
-                              : null,
+                            h("div", { style: { marginTop: 6, fontSize: 10.5, color: "#64748B", display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
+                              m.metaProvider ? h("span", { className: "notranslate", translate: "no", style: { background: "#F1F5F4", color: "#1F5E5B", padding: "1px 6px", borderRadius: 99, fontWeight: 700 } }, m.metaProvider) : null,
+                              m.metaLatencyMs > 0 ? h("span", { className: "notranslate", translate: "no" }, `${(m.metaLatencyMs / 1000).toFixed(1)} dtk`) : null,
+                              h("button", {
+                                type: "button",
+                                onClick: () => speakReply(m.text, ttsMode === "off" ? "natural" : ttsMode),
+                                style: { marginLeft: "auto", border: "1px solid #DCE5E2", background: "#F8FAF9", color: "#1F5E5B", borderRadius: 99, padding: "2px 7px", fontSize: 10.5, fontWeight: 700, cursor: "pointer" },
+                              }, "Dengar"),
+                            ),
                             (m.drafts || []).filter((d) => d.status === "pending" && !d.locked).length > 1
                               ? h("button", {
                                   type: "button",
@@ -1737,118 +2570,300 @@ ATURAN: cocokkan salah ucap suara ke PRODUK/ALIAS terdekat. 1 kalimat boleh mult
                     h("div", { ref: scrollEndRef }),
                   ),
 
-                  // Pending photo preview strip
-                  pendingImage
-                    ? h("div", { style: { padding: "6px 12px", background: "#E8F3F1", display: "flex", alignItems: "center", gap: 8, borderTop: "1px solid #CBD9D6", flexShrink: 0 } },
-                        h("img", { src: pendingImage.dataUrl, alt: "Pratinjau", style: { width: 42, height: 42, objectFit: "cover", borderRadius: 8 } }),
-                        h("div", { style: { flex: 1, fontSize: 12, color: "#123D3B", fontWeight: 600 } }, "Foto siap dikirim. Tambah ketikan/suara atau langsung kirim."),
-                        h("button", { type: "button", onClick: () => setPendingImage(null), style: { border: "none", background: "none", fontWeight: 800, color: "#991B1B", cursor: "pointer" } }, "Hapus"),
+                  // Inline Undo banner inside drawer (never overlaps the app header!)
+                  undoToast && open
+                    ? h("div", {
+                        style: {
+                          margin: "0 10px 6px",
+                          padding: "7px 11px",
+                          borderRadius: 10,
+                          background: "#123D3B",
+                          color: "#fff",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          fontSize: 12,
+                          fontWeight: 600,
+                          flexShrink: 0,
+                        },
+                      },
+                        h("span", { style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, undoToast.label),
+                        h("button", {
+                          type: "button",
+                          onClick: () => {
+                            const found = auditLog.find((x) => x.id === undoToast.logId);
+                            if (found) undoLogEntry(found);
+                          },
+                          style: { background: "#F59E0B", color: "#1E2A2A", border: "none", borderRadius: 999, padding: "3px 9px", fontSize: 11, fontWeight: 800, cursor: "pointer", flexShrink: 0 },
+                        }, "Urungkan"),
                       )
                     : null,
 
-                  // Composer
-                  h("div", { style: { padding: "9px 10px", background: "#fff", borderTop: "1px solid #DCE5E2", display: "flex", alignItems: "center", gap: 7, flexShrink: 0 } },
-                    h("input", {
-                      ref: fileInputRef,
-                      type: "file",
-                      accept: "image/*",
-                      capture: "environment",
-                      style: { display: "none" },
-                      onChange: (e) => {
-                        const f = e.target.files && e.target.files[0];
-                        if (f) handlePickImage(f);
-                        e.target.value = "";
-                      },
-                    }),
-                    h("button", {
-                      type: "button",
-                      onClick: () => fileInputRef.current && fileInputRef.current.click(),
-                      "aria-label": "Foto nota atau barang",
-                      style: { width: 40, height: 40, borderRadius: 10, border: "1px solid #CBD9D6", background: "#F5F6F1", color: "#1F5E5B", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0, padding: 0 },
+                  // Pending photo/gallery thumbnails (supports up to 4 images)
+                  pendingImages.length > 0
+                    ? h("div", { style: { padding: "6px 10px", background: "#E8F3F1", display: "flex", alignItems: "center", gap: 8, borderTop: "1px solid #CBD9D6", flexShrink: 0, overflowX: "auto" } },
+                        pendingImages.map((im) =>
+                          h("div", { key: im.id, style: { position: "relative", flexShrink: 0 } },
+                            h("img", { src: im.dataUrl, alt: im.name || "Pratinjau", style: { width: 46, height: 46, objectFit: "cover", borderRadius: 8, border: "1px solid #9EC0BA", display: "block" } }),
+                            h("button", {
+                              type: "button",
+                              "aria-label": "Hapus gambar",
+                              onClick: () => setPendingImages((prev) => prev.filter((x) => x.id !== im.id)),
+                              style: { position: "absolute", top: -5, right: -5, width: 18, height: 18, borderRadius: "50%", border: "none", background: "#DC2626", color: "#fff", fontSize: 11, fontWeight: 800, cursor: "pointer", padding: 0, lineHeight: "18px" },
+                            }, "×"),
+                          ),
+                        ),
+                        h("span", { style: { fontSize: 11.5, color: "#123D3B", fontWeight: 600, marginLeft: 2 } }, `${pendingImages.length}/4 siap`),
+                      )
+                    : null,
+
+                  // Hidden file inputs: one for Camera directly, one for Gallery/Files (multiple, no capture!)
+                  h("input", {
+                    ref: cameraInputRef,
+                    type: "file",
+                    accept: "image/*",
+                    capture: "environment",
+                    style: { display: "none" },
+                    onChange: (e) => {
+                      if (e.target.files) handlePickImages(e.target.files);
+                      e.target.value = "";
                     },
-                      h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
-                        h("path", { d: "M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" }),
-                        h("circle", { cx: 12, cy: 13, r: 4 }),
-                      ),
-                    ),
-                    h("input", {
-                      type: "text",
-                      value: inputText,
-                      onChange: (e) => setInputText(e.target.value),
-                      onKeyDown: (e) => {
-                        if (e.key === "Enter" && !e.shiftKey && (inputText.trim() || pendingImage)) {
-                          e.preventDefault();
-                          sendCommand({ text: inputText.trim(), imageObj: pendingImage || undefined });
-                        }
-                      },
-                      placeholder: recording ? `Merekam suara... ${recordSec}d` : "Ketik perintah / tanya toko...",
-                      disabled: recording,
-                      style: { flex: 1, minWidth: 0, height: 40, padding: "0 11px", borderRadius: 10, border: "1px solid #CBD9D6", fontSize: 13.5, background: recording ? "#F0FDF4" : "#fff", outline: "none" },
-                    }),
-                    hasSpeechRecognition()
-                      ? h("button", {
-                          type: "button",
-                          onClick: toggleVoiceMode,
-                          title: voiceMode === "fast" ? "Suara Cepat (live teks id-ID)" : "Suara HD (rekam audio -> Gemini)",
-                          style: {
-                            height: 40,
-                            padding: "0 7px",
-                            borderRadius: 10,
-                            border: "1px solid #CBD9D6",
-                            background: voiceMode === "fast" ? "#E8F3F1" : "#FFFBEB",
-                            color: voiceMode === "fast" ? "#1F5E5B" : "#92400E",
-                            fontSize: 10.5,
-                            fontWeight: 800,
-                            cursor: "pointer",
-                            flexShrink: 0,
-                          },
-                        }, voiceMode === "fast" ? "Cepat" : "HD")
-                      : null,
-                    (inputText.trim() || pendingImage) && !recording
-                      ? h("button", {
-                          type: "button",
-                          onClick: () => sendCommand({ text: inputText.trim(), imageObj: pendingImage || undefined }),
-                          style: { height: 40, padding: "0 13px", borderRadius: 10, border: "none", background: "#1F5E5B", color: "#fff", fontWeight: 800, fontSize: 13, cursor: "pointer", flexShrink: 0 },
-                        }, "Kirim")
-                      : h("button", {
-                          type: "button",
-                          "data-testid": "ai-mic-btn",
-                          onClick: () => (recording ? stopRecording() : startRecording()),
-                          "aria-label": recording ? "Hentikan & kirim suara" : "Bicara ke asisten",
-                          style: {
-                            height: 40,
-                            minWidth: 46,
-                            padding: "0 12px",
-                            borderRadius: 10,
-                            border: "none",
-                            background: recording ? "#DC2626" : "#1F5E5B",
-                            color: "#fff",
-                            fontWeight: 800,
-                            fontSize: 12.5,
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            gap: 5,
-                            cursor: "pointer",
-                            flexShrink: 0,
-                          },
+                  }),
+                  h("input", {
+                    ref: galleryInputRef,
+                    type: "file",
+                    accept: "image/*",
+                    multiple: true,
+                    style: { display: "none" },
+                    onChange: (e) => {
+                      if (e.target.files) handlePickImages(e.target.files);
+                      e.target.value = "";
+                    },
+                  }),
+
+                  // Attach choice popover (Camera OR Gallery/File)
+                  attachMenuOpen && !recording
+                    ? h("div", {
+                        "data-testid": "ai-attach-menu",
+                        style: {
+                          padding: "8px 10px",
+                          background: "#FFFFFF",
+                          borderTop: "1px solid #DCE5E2",
+                          display: "flex",
+                          gap: 8,
+                          flexShrink: 0,
                         },
-                          recording
-                            ? `Stop ${recordSec}s`
-                            : h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", fill: "none", stroke: "#FFFFFF", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+                      },
+                        h("button", {
+                          type: "button",
+                          onClick: () => { setAttachMenuOpen(false); if (cameraInputRef.current) cameraInputRef.current.click(); },
+                          style: { flex: 1, padding: "9px 10px", borderRadius: 10, border: "1px solid #CBD9D6", background: "#F5F6F1", color: "#123D3B", fontSize: 12.5, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 },
+                        },
+                          h("svg", { width: 17, height: 17, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+                            h("path", { d: "M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" }),
+                            h("circle", { cx: 12, cy: 13, r: 4 }),
+                          ),
+                          "Ambil Foto",
+                        ),
+                        h("button", {
+                          type: "button",
+                          onClick: () => { setAttachMenuOpen(false); if (galleryInputRef.current) galleryInputRef.current.click(); },
+                          style: { flex: 1, padding: "9px 10px", borderRadius: 10, border: "1px solid #1F5E5B", background: "#E8F3F1", color: "#123D3B", fontSize: 12.5, fontWeight: 700, cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 6 },
+                        },
+                          h("svg", { width: 17, height: 17, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+                            h("rect", { x: 3, y: 3, width: 18, height: 18, rx: 2, ry: 2 }),
+                            h("circle", { cx: 8.5, cy: 8.5, r: 1.5 }),
+                            h("polyline", { points: "21 15 16 10 5 21" }),
+                          ),
+                          "Galeri / File",
+                        ),
+                      )
+                    : null,
+
+                  // Claude-style Composer
+                  recording
+                    ? h("div", {
+                        "data-testid": "ai-listening-bar",
+                        style: { padding: "9px 10px", background: "#F0FDF4", borderTop: "1px solid #86EFAC", display: "flex", alignItems: "center", gap: 8, flexShrink: 0 },
+                      },
+                        h("button", {
+                          type: "button",
+                          onClick: () => finishRecording(true),
+                          style: { height: 40, padding: "0 12px", borderRadius: 10, border: "1px solid #FECACA", background: "#fff", color: "#991B1B", fontSize: 12.5, fontWeight: 700, cursor: "pointer", flexShrink: 0 },
+                        }, "Batal"),
+                        h("div", { style: { flex: 1, minWidth: 0, display: "flex", alignItems: "center", gap: 7 } },
+                          h("div", { style: { display: "flex", alignItems: "center", gap: 3, flexShrink: 0 } },
+                            [0, 1, 2].map((b) =>
+                              h("span", { key: b, style: { width: 3.5, height: 14, borderRadius: 99, background: "#16A34A", animation: `awAiWave 0.9s ease-in-out ${b * 0.16}s infinite` } }),
+                            ),
+                          ),
+                          h("span", { style: { fontSize: 12.5, color: "#14532D", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+                            inputText.trim() || (voiceMode === "hd" ? "Merekam suara... bicara sampai selesai" : "Mendengarkan... bicara sampai selesai"),
+                          ),
+                        ),
+                        h("button", {
+                          type: "button",
+                          "data-testid": "ai-send-voice-btn",
+                          onClick: () => finishRecording(false),
+                          style: { height: 40, padding: "0 14px", borderRadius: 10, border: "none", background: "#1F5E5B", color: "#fff", fontSize: 13, fontWeight: 800, cursor: "pointer", flexShrink: 0 },
+                        }, "Kirim"),
+                      )
+                    : h("div", { style: { padding: "9px 10px", background: "#fff", borderTop: "1px solid #DCE5E2", display: "flex", alignItems: "center", gap: 7, flexShrink: 0 } },
+                        h("button", {
+                          type: "button",
+                          "data-testid": "ai-attach-btn",
+                          onClick: () => setAttachMenuOpen((v) => !v),
+                          "aria-label": "Lampirkan foto kamera atau galeri",
+                          style: { width: 40, height: 40, borderRadius: 10, border: `1px solid ${attachMenuOpen ? "#1F5E5B" : "#CBD9D6"}`, background: attachMenuOpen ? "#E8F3F1" : "#F5F6F1", color: "#1F5E5B", display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", flexShrink: 0, padding: 0 },
+                        },
+                          h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
+                            h("path", { d: "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48" }),
+                          ),
+                        ),
+                        h("input", {
+                          type: "text",
+                          value: inputText,
+                          onChange: (e) => setInputText(e.target.value),
+                          onPaste: (e) => {
+                            const items = e.clipboardData && e.clipboardData.items;
+                            if (!items) return;
+                            const pastedFiles = [];
+                            for (let i = 0; i < items.length; i++) {
+                              if (items[i].type && items[i].type.startsWith("image/")) {
+                                const f = items[i].getAsFile();
+                                if (f) pastedFiles.push(f);
+                              }
+                            }
+                            if (pastedFiles.length) handlePickImages(pastedFiles);
+                          },
+                          onKeyDown: (e) => {
+                            if (e.key === "Enter" && !e.shiftKey && (inputText.trim() || pendingImages.length > 0)) {
+                              e.preventDefault();
+                              sendCommand({ text: inputText.trim(), imagesList: pendingImages });
+                            }
+                          },
+                          placeholder: "Ketik perintah / tanya toko...",
+                          style: { flex: 1, minWidth: 0, height: 40, padding: "0 11px", borderRadius: 10, border: "1px solid #CBD9D6", fontSize: 13.5, background: "#fff", outline: "none" },
+                        }),
+                        hasSpeechRecognition()
+                          ? h("button", {
+                              type: "button",
+                              onClick: toggleVoiceMode,
+                              title: voiceMode === "fast" ? "Suara Cepat (live teks id-ID)" : "Suara HD (rekam audio -> Gemini)",
+                              style: {
+                                height: 40,
+                                padding: "0 7px",
+                                borderRadius: 10,
+                                border: "1px solid #CBD9D6",
+                                background: voiceMode === "fast" ? "#E8F3F1" : "#FFFBEB",
+                                color: voiceMode === "fast" ? "#1F5E5B" : "#92400E",
+                                fontSize: 10.5,
+                                fontWeight: 800,
+                                cursor: "pointer",
+                                flexShrink: 0,
+                              },
+                            }, voiceMode === "fast" ? "Cepat" : "HD")
+                          : null,
+                        (inputText.trim() || pendingImages.length > 0)
+                          ? h("button", {
+                              type: "button",
+                              onClick: () => sendCommand({ text: inputText.trim(), imagesList: pendingImages }),
+                              style: { height: 40, padding: "0 13px", borderRadius: 10, border: "none", background: "#1F5E5B", color: "#fff", fontWeight: 800, fontSize: 13, cursor: "pointer", flexShrink: 0 },
+                            }, "Kirim")
+                          : h("button", {
+                              type: "button",
+                              "data-testid": "ai-mic-btn",
+                              onClick: () => startRecording(),
+                              "aria-label": "Bicara ke asisten",
+                              style: {
+                                height: 40,
+                                minWidth: 46,
+                                padding: "0 12px",
+                                borderRadius: 10,
+                                border: "none",
+                                background: "#1F5E5B",
+                                color: "#fff",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                cursor: "pointer",
+                                flexShrink: 0,
+                              },
+                            },
+                              h("svg", { width: 20, height: 20, viewBox: "0 0 24 24", fill: "none", stroke: "#FFFFFF", strokeWidth: 2, strokeLinecap: "round", strokeLinejoin: "round" },
                                 h("path", { d: "M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" }),
                                 h("path", { d: "M19 10v2a7 7 0 0 1-14 0v-2" }),
                                 h("line", { x1: 12, y1: 19, x2: 12, y2: 23 }),
                                 h("line", { x1: 8, y1: 23, x2: 16, y2: 23 }),
                               ),
-                        ),
-                  ),
+                            ),
+                      ),
                 )
               : null,
 
             // === TAB: RIWAYAT & UNDO ===
             subTab === "log"
               ? h("div", { className: "aw-ai-scroll", style: { flex: 1, overflowY: "auto", padding: 12, display: "flex", flexDirection: "column", gap: 8 } },
+                  // 1-Click Duplicate Cleanup & Log Compaction Tool (Mode Bos)
+                  isBos && api.scanAiDuplicates
+                    ? h("div", {
+                        style: {
+                          background: dupScan && dupScan.hasIssues ? "#FEF2F2" : "#F0FDF4",
+                          border: `1px solid ${dupScan && dupScan.hasIssues ? "#FECACA" : "#BBF7D0"}`,
+                          borderRadius: 12,
+                          padding: "10px 11px",
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 6,
+                        },
+                      },
+                        h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 } },
+                          h("span", { style: { fontSize: 12, fontWeight: 800, color: dupScan && dupScan.hasIssues ? "#991B1B" : "#166534" } },
+                            dupScanning ? "Memindai data duplikat..." : dupScan && dupScan.hasIssues ? "Duplikat AI Terdeteksi" : "Periksa & Rapikan Data AI",
+                          ),
+                          h("button", {
+                            type: "button",
+                            disabled: dupScanning || dupCleaning,
+                            onClick: runDupScan,
+                            style: { border: "1px solid #CBD9D6", background: "#fff", color: "#1F5E5B", borderRadius: 7, padding: "3px 8px", fontSize: 11, fontWeight: 700, cursor: "pointer" },
+                          }, dupScanning ? "Cek..." : "Pindai Ulang"),
+                        ),
+                        dupScan && dupScan.hasIssues
+                          ? h("div", { style: { fontSize: 11.5, color: "#7F1D1D", lineHeight: 1.4 } },
+                              [
+                                dupScan.dupKasCount > 0 ? `${dupScan.dupKasCount} kas ganda (${fmtRp(dupScan.dupKasAmount)})` : "",
+                                dupScan.dupMirrorCount > 0 ? `${dupScan.dupMirrorCount} mirror Keuangan ganda` : "",
+                                dupScan.dupHppCount > 0 ? `${dupScan.dupHppCount} baris HPP ganda` : "",
+                                dupScan.dupProductCount > 0 ? `${dupScan.dupProductCount} produk dobel` : "",
+                                dupScan.logKb > 60 ? `Log berat (${dupScan.logKb} KB)` : "",
+                              ].filter(Boolean).join(" · "),
+                              " — 1 catatan asli tetap disimpan.",
+                            )
+                          : dupScan && !dupScan.hasIssues
+                            ? h("div", { style: { fontSize: 11.5, color: "#166534" } }, "Tidak ada catatan Belanja AI ganda. Data kas, Keuangan, dan log ringan.")
+                            : null,
+                        dupScan && dupScan.hasIssues
+                          ? h("button", {
+                              type: "button",
+                              disabled: dupCleaning,
+                              onClick: runDupCleanup,
+                              style: {
+                                width: "100%",
+                                padding: "8px 10px",
+                                borderRadius: 8,
+                                border: "none",
+                                background: dupCleaning ? "#64748B" : "#DC2626",
+                                color: "#fff",
+                                fontSize: 12,
+                                fontWeight: 800,
+                                cursor: dupCleaning ? "not-allowed" : "pointer",
+                              },
+                            }, dupCleaning ? "Membersihkan..." : "Rapikan Duplikat Sekarang (1 Klik)")
+                          : null,
+                        dupMsg ? h("div", { style: { fontSize: 11.5, color: "#166534", fontWeight: 700, background: "#DCFCE7", padding: "6px 8px", borderRadius: 8 } }, dupMsg) : null,
+                      )
+                    : null,
                   auditLog.length === 0
                     ? h("div", { style: { textAlign: "center", color: "#6B7280", fontSize: 13, padding: "32px 16px" } }, "Belum ada aktivitas asisten.")
                     : auditLog.map((it) =>
