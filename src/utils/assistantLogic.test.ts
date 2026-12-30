@@ -16,6 +16,11 @@ import {
   allocateBatchHpp,
   resolveAssistantDateRange,
   groupPurchasesBySupplier,
+  suggestSimilarProducts,
+  resolveSpokenProduct,
+  checkPriceMismatch,
+  checkQtySanity,
+  evaluateActionItemsSafety,
   type AssistantProduct,
   type AssistantWallet,
   type RouterProviderConfig,
@@ -83,6 +88,9 @@ test("isBossProtectedAction locks sensitive actions while allowing cashier daily
   assert.equal(isBossProtectedAction("purchase_stock"), true);
   assert.equal(isBossProtectedAction("update_product_price"), true);
   assert.equal(isBossProtectedAction("check_info", { infoTopic: "profit" }), true);
+  assert.equal(isBossProtectedAction("adjust_stock"), true);
+  assert.equal(isBossProtectedAction("record_piutang"), false);
+  assert.equal(isBossProtectedAction("pay_piutang"), false);
   assert.equal(isBossProtectedAction("check_info", { infoTopic: "hpp" }), true);
   assert.equal(isBossProtectedAction("check_info", { infoTopic: "wallets" }), true);
   assert.equal(isBossProtectedAction("check_info", { infoTopic: "purchases" }), true);
@@ -254,5 +262,157 @@ test("groupPurchasesBySupplier groups by shop, deduplicates matching kas entry, 
   assert.equal(manualOnly.groups[0].items[0].isKasOnly, true);
 });
 
+test("suggestSimilarProducts maps Indonesian receipt abbreviations to existing store products", () => {
+  const catalog = [
+    { id: "p1", name: "Pulpen Hitam AE7", price: 2500, stock: 12 },
+    { id: "p2", name: "Pulpen Biru Standard", price: 2500, stock: 8 },
+    { id: "p3", name: "Tisu Nice 250s", price: 11000, stock: 5 },
+    { id: "p4", name: "Lakban Bening 45mm", price: 12000, stock: 4 },
+    { id: "p5", name: "Baterai ABC Alkaline AA", price: 15000, stock: 10 },
+  ];
 
+  const penMatches = suggestSimilarProducts("BOLPOIN STD AE7 0.5 HTM", catalog, {}, 3);
+  assert.ok(penMatches.length >= 1, "should suggest pulpen");
+  assert.equal(penMatches[0].id, "p1");
+
+  const tissueMatches = suggestSimilarProducts("TISSUE NICE FACIAL 250S ORIGINAL PROMO", catalog, {}, 3);
+  assert.ok(tissueMatches.length >= 1);
+  assert.equal(tissueMatches[0].id, "p3");
+
+  const batteryMatches = suggestSimilarProducts("BATRE ABC AA PCS MURAH", catalog, {}, 3);
+  assert.ok(batteryMatches.length >= 1);
+  assert.equal(batteryMatches[0].id, "p5");
+
+  const unrelated = suggestSimilarProducts("SEPATU OLAHRAGA NIKE AIR", catalog, {}, 3);
+  assert.equal(unrelated.length, 0);
+
+  // Respects existing aliases for recall
+  const viaAlias = suggestSimilarProducts("pena kantor hitam", catalog, { "pulpen kantor": "p1" }, 3);
+  assert.ok(viaAlias.length >= 1);
+  assert.equal(viaAlias[0].id, "p1");
+});
+
+const warungCatalog: AssistantProduct[] = [
+  { id: "bb", name: "Big Babol Strawberry", price: 1000, hpp: 700, stock: 40, category: "Permen" },
+  { id: "tg", name: "Teh Gelas Cup", price: 1000, hpp: 700, stock: 30, category: "Minuman" },
+  { id: "tb", name: "Teh Botol Sosro 350ml", price: 4000, hpp: 2900, stock: 18, category: "Minuman" },
+  { id: "ek1", name: "Es Krim Aice Cup", price: 3000, hpp: 2000, stock: 15, category: "Es" },
+  { id: "ek2", name: "Es Krim Coklat Stik", price: 5000, hpp: 3500, stock: 10, category: "Es" },
+  { id: "ek3", name: "Es Krim Magnum Almond", price: 12000, hpp: 9000, stock: 4, category: "Es" },
+  { id: "aq", name: "Aqua 600ml", price: 4000, hpp: 2500, stock: 22, category: "Minuman" },
+  { id: "lm", name: "Le Minerale 600ml", price: 3500, hpp: 2300, stock: 14, category: "Minuman" },
+  { id: "im", name: "Indomie Goreng", price: 3500, hpp: 2800, stock: 45, category: "Mie" },
+];
+
+test("field sim: 'permen karet' suggests Big Babol instead of silently failing or guessing wrong", () => {
+  const res = resolveSpokenProduct({ spokenName: "permen karet", products: warungCatalog });
+  assert.equal(res.status, "ambiguous");
+  assert.equal(res.best, null);
+  assert.equal(res.source, "generic");
+  assert.ok(res.candidates.some((c) => c.product.id === "bb"), "must suggest Big Babol");
+
+  // After user taps 'Ingat alias', next time it matches Big Babol automatically
+  const afterAlias = resolveSpokenProduct({
+    spokenName: "permen karet",
+    products: warungCatalog,
+    aliasMap: { "permen karet": "bb" },
+  });
+  assert.equal(afterAlias.status, "matched");
+  assert.equal(afterAlias.best?.id, "bb");
+  assert.equal(afterAlias.source, "alias");
+});
+
+test("field sim: rejects hallucinated AI productId when 'teh pucuk' is wrongly mapped to 'Teh Gelas'", () => {
+  const res = resolveSpokenProduct({
+    spokenName: "teh pucuk",
+    productId: "tg",
+    productName: "Teh Gelas Cup",
+    products: warungCatalog,
+  });
+  assert.equal(res.rejectedAiId, true);
+  assert.equal(res.status, "ambiguous");
+  assert.equal(res.best, null);
+  assert.ok(res.candidates.length >= 1);
+});
+
+test("field sim: ambiguous generic 'es krim' lists all variants with different prices", () => {
+  const res = resolveSpokenProduct({ spokenName: "es krim", products: warungCatalog });
+  assert.equal(res.status, "ambiguous");
+  assert.equal(res.best, null);
+  assert.ok(res.candidates.length >= 3);
+});
+
+test("field sim: spoken price helps rank 'Teh Botol' (4rb) above 'Teh Gelas' (1rb)", () => {
+  const res = resolveSpokenProduct({ spokenName: "teh", spokenPrice: 4000, products: warungCatalog });
+  assert.ok(res.candidates.length >= 2);
+  assert.equal(res.candidates[0].product.id, "tb");
+});
+
+test("field sim: flags price_mismatch when family says 'teh gelas' Rp 4.000 vs data Rp 1.000", () => {
+  const pm = checkPriceMismatch(4000, 1000);
+  assert.equal(pm.mismatch, true);
+  assert.equal(pm.diff, 3000);
+
+  const res = resolveSpokenProduct({
+    spokenName: "teh gelas cup",
+    spokenPrice: 4000,
+    products: warungCatalog,
+  });
+  assert.equal(res.status, "price_mismatch");
+  assert.equal(res.priceMismatch, true);
+  assert.equal(res.best?.id, "tg");
+});
+
+test("field sim: flags truly missing items as not_found with zero silent guessing", () => {
+  const res = resolveSpokenProduct({ spokenName: "charger iphone 15 pro", products: warungCatalog });
+  assert.equal(res.status, "not_found");
+  assert.equal(res.best, null);
+  assert.equal(res.candidates.length, 0);
+});
+
+test("field sim: catches STT price-as-qty mistake ('ambil 1000 es krim')", () => {
+  const q1 = checkQtySanity(1000, true);
+  assert.equal(q1.suspicious, true);
+  assert.match(q1.warning, /harga/i);
+
+  const q2 = checkQtySanity(2, true);
+  assert.equal(q2.suspicious, false);
+});
+
+test("field sim: evaluateActionItemsSafety blocks unsafe orders and allows exact unambiguous ones", () => {
+  const safe = evaluateActionItemsSafety(
+    [{ spokenName: "Aqua 600ml", qty: 2 }, { spokenName: "Indomie Goreng", qty: 3 }],
+    warungCatalog,
+  );
+  assert.equal(safe.allSafe, true);
+  assert.equal(safe.needsConfirmation, false);
+  assert.equal(safe.resolvedCount, 2);
+
+  const unsafe = evaluateActionItemsSafety(
+    [
+      { spokenName: "Aqua 600ml", qty: 1 },
+      { spokenName: "permen karet", qty: 2 },
+      { spokenName: "teh pucuk", productId: "tg", qty: 1 },
+    ],
+    warungCatalog,
+  );
+  assert.equal(unsafe.allSafe, false);
+  assert.equal(unsafe.needsConfirmation, true);
+  assert.equal(unsafe.ambiguousCount, 2);
+
+  const qtyTrap = evaluateActionItemsSafety(
+    [{ spokenName: "Aqua 600ml", qty: 4000 }],
+    warungCatalog,
+  );
+  assert.equal(qtyTrap.allSafe, false);
+  assert.equal(qtyTrap.qtySuspiciousCount, 1);
+});
+
+test("field sim: 'air mineral' suggests Aqua and Le Minerale without blind auto-match", () => {
+  const res = resolveSpokenProduct({ spokenName: "air mineral", products: warungCatalog });
+  assert.equal(res.status, "ambiguous");
+  assert.equal(res.best, null);
+  const ids = res.candidates.map((c) => c.product.id);
+  assert.ok(ids.includes("aq") && ids.includes("lm"));
+});
 

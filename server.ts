@@ -4,6 +4,7 @@ import path from "path";
 import { createServer as createViteServer } from "vite";
 import {
   runAssistantCommand,
+  runManagerDiscussion,
   synthesizeIndonesianSpeech,
   type AssistantRequestContext,
 } from "./server/assistantEngine.ts";
@@ -121,6 +122,55 @@ app.post("/api/assistant/command", async (req, res) => {
   } catch (err) {
     const e = err as Error & { httpStatus?: number };
     res.status(e.httpStatus || 500).json({ error: e.message || "Gagal memproses asisten AI." });
+  }
+});
+
+// =============================================================================
+// 1b) AI MANAGER DISCUSSION ENDPOINT (Flexible CFO/Manager + Loan/Product Review)
+// =============================================================================
+app.post("/api/assistant/manager", async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const text = typeof body.text === "string" ? body.text.trim().slice(0, 2500) : "";
+    const audioBase64 = typeof body.audioBase64 === "string" ? body.audioBase64.replace(/^data:[^;]+;base64,/, "") : "";
+    const audioMimeType = typeof body.audioMimeType === "string" ? body.audioMimeType : "";
+    const imageBase64 = typeof body.imageBase64 === "string" ? body.imageBase64.replace(/^data:[^;]+;base64,/, "") : "";
+    const imageMimeType = typeof body.imageMimeType === "string" ? body.imageMimeType : "";
+    if (!text && !imageBase64 && !audioBase64) {
+      res.status(400).json({ error: "Tulis pertanyaan, rekam suara, atau lampirkan foto terlebih dahulu." });
+      return;
+    }
+    if (audioBase64 && !ALLOWED_AUDIO_MIME.test(audioMimeType || "audio/webm")) {
+      res.status(400).json({ error: "Format audio tidak didukung." });
+      return;
+    }
+    if (imageBase64 && !ALLOWED_IMAGE_MIME.test(imageMimeType || "image/jpeg")) {
+      res.status(400).json({ error: "Format gambar tidak didukung." });
+      return;
+    }
+    const history = Array.isArray(body.history)
+      ? body.history
+          .slice(-10)
+          .filter((m: unknown) => m && typeof m === "object")
+          .map((m: { role?: string; text?: string }) => ({
+            role: (m.role === "assistant" ? "assistant" : "user") as "user" | "assistant",
+            text: String(m.text || "").slice(0, 1200),
+          }))
+      : [];
+    const snapshot = body.snapshot && typeof body.snapshot === "object" ? body.snapshot as Record<string, unknown> : {};
+    const result = await runManagerDiscussion({
+      text,
+      audioBase64: audioBase64 || undefined,
+      audioMimeType: audioBase64 ? cleanMime(audioMimeType, "audio/webm") : undefined,
+      history,
+      imageBase64: imageBase64 || undefined,
+      imageMimeType: imageBase64 ? cleanMime(imageMimeType, "image/jpeg") : undefined,
+      snapshot,
+    });
+    res.json(result);
+  } catch (err) {
+    const e = err as Error & { httpStatus?: number };
+    res.status(e.httpStatus || 500).json({ error: e.message || "Gagal berdiskusi dengan Manajer AI." });
   }
 });
 

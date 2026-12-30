@@ -113,26 +113,33 @@ const ACTION_SCHEMA = {
               "check_info",
               "delete_tx",
               "learn_alias",
+              "record_piutang",
+              "pay_piutang",
+              "adjust_stock",
             ],
           },
           summary: { type: "string" },
           paymentMethod: { type: "string" },
           penerima: { type: "string" },
+          customerName: { type: "string" },
           note: { type: "string" },
           category: { type: "string" },
           area: { type: "string" },
           kind: { type: "string", enum: ["masuk", "keluar", "transfer"] },
           pocket: { type: "string", enum: ["tunai", "saldo"] },
+          toPocket: { type: "string", enum: ["tunai", "saldo"] },
           walletId: { type: "string" },
           walletName: { type: "string" },
           toWalletId: { type: "string" },
           toWalletName: { type: "string" },
           amount: { type: "number" },
           targetCash: { type: "number" },
+          isLoss: { type: "boolean" },
           targetDigital: { type: "number" },
           cashBreakdown: { type: "string" },
           digitalBreakdown: { type: "string" },
           supplierName: { type: "string" },
+          sumber: { type: "string", enum: ["laci", "saldo", "modal", "cadangan"] },
           totalCost: { type: "number" },
           productId: { type: "string" },
           productName: { type: "string" },
@@ -140,6 +147,8 @@ const ACTION_SCHEMA = {
           price: { type: "number" },
           hpp: { type: "number" },
           stock: { type: "number" },
+          targetStock: { type: "number" },
+          stockDelta: { type: "number" },
           infoTopic: {
             type: "string",
             enum: [
@@ -179,6 +188,7 @@ const ACTION_SCHEMA = {
                 productName: { type: "string" },
                 shopName: { type: "string" },
                 qty: { type: "number" },
+                spokenPrice: { type: "number" },
                 isiPcs: { type: "number" },
                 unitCost: { type: "number" },
                 lineSubtotal: { type: "number" },
@@ -218,11 +228,12 @@ function buildSystemInstruction(ctx: AssistantRequestContext): string {
   const storeName = ctx.storeName || "AW Store";
   // Keep prompt compact for sub-2s latency
   const productLines = (ctx.products || [])
-    .slice(0, 180)
+    .slice(0, 350)
     .map((p) => {
       const hppPart = mode === "bos" && p.hpp ? `|h:${p.hpp}` : "";
       const stokPart = p.stock !== undefined ? `|s:${p.stock}` : "";
-      return `${p.id}|${p.name}|${p.price}${hppPart}${stokPart}`;
+      const catPart = p.category ? `|c:${p.category}` : "";
+      return `${p.id}|${p.name}|${p.price}${hppPart}${stokPart}${catPart}`;
     })
     .join("\n");
 
@@ -259,11 +270,14 @@ TUGAS: Balas HANYA JSON valid dengan field: transcript, replyText (maks 2 kalima
 Tipe action yang tersedia:
 - add_to_cart: pesanan pembeli ("beli Kiko 1, mie 2") -> items[{productId,spokenName,productName,qty}]
 - record_pribadi: ambil pribadi ("Putri ambil es krim 1") -> penerima, items[...]
-- add_wallet_tx: masuk/keluar/transfer uang -> kind, pocket(tunai/saldo), walletId, walletName, toWalletId, amount, category, note (default operasional: kas-aw-store)
+- add_wallet_tx: masuk/keluar/transfer uang -> kind, pocket(tunai/saldo), toPocket(tunai/saldo jika transfer antar kantong), walletId, walletName, toWalletId, toWalletName, amount, category, note (default operasional: kas-aw-store)
 - adjust_wallet: sesuaikan saldo nyata -> walletId, walletName, targetCash, targetDigital, cashBreakdown, digitalBreakdown
-- purchase_stock: nota/screenshot Shopee atau belanja stok -> supplierName (mis. "Shopee" atau nama toko), totalCost (TOTAL PESANAN / "Total X produk" yang dibayar termasuk ongkir/biaya layanan), items[{productId,spokenName,productName,shopName,qty,isiPcs,unitCost,lineSubtotal,suggestedPrice}]. shopName = nama toko spesifik per barang jika terlihat di screenshot Shopee (mis. "Shopee - Toys Center Group 01", "Shopee - Stationix.1524"). isiPcs = isi dalam 1 pack bila tertulis di judul (contoh "20pcs gantungan kunci" -> qty:1, isiPcs:20; "12pcs kalung" -> qty:1, isiPcs:12; satuan biasa -> isiPcs:1). lineSubtotal = total harga baris sebelum ongkir.
+- purchase_stock: nota/screenshot Shopee atau belanja stok -> supplierName (mis. "Shopee" atau nama toko), sumber ("saldo" jika bayar lewat Shopee/ShopeePay/transfer/QRIS/DANA/OVO/bank, "modal" jika dari Kotak Modal Kulakan, "cadangan" jika Dana Cadangan, atau "laci" jika cash laci), totalCost (TOTAL PESANAN / "Total X produk" yang dibayar termasuk ongkir/biaya layanan), items[{productId,spokenName,productName,shopName,qty,isiPcs,unitCost,lineSubtotal,suggestedPrice}]. shopName = nama toko spesifik per barang jika terlihat di screenshot Shopee (mis. "Shopee - Toys Center Group 01", "Shopee - Stationix.1524"). isiPcs = isi dalam 1 pack bila tertulis di judul (contoh "20pcs gantungan kunci" -> qty:1, isiPcs:20; "12pcs kalung" -> qty:1, isiPcs:12; satuan biasa -> isiPcs:1). lineSubtotal = total harga baris sebelum ongkir.
 - create_product: 1 produk baru tunggal (bukan dari nota multi-item) -> productName, price, hpp, stock, category
 - update_product_price: ubah harga -> productId, productName, price, hpp
+- adjust_stock: koreksi stok opname / barang rusak/hilang TANPA uang kas ("stok Aqua ternyata 12", "susu basi/rusak 2 pcs", "tambah stok pulpen 3 selisih hitung") -> productId, productName, targetStock (jika disebut angka akhir "jadi 12"), stockDelta (jika +/- selisih, mis. -2 rusak atau +3 selisih), note (alasan)
+- record_piutang: catat kasbon/piutang pelanggan baru ("Bu Siti kasbon 50rb", "Pak Budi ngutang Kiko 2") -> customerName, amount (boleh 0 bila ada items), items (opsional jika barang disebut), note
+- pay_piutang: catat bayar/cicil/lunas kasbon pelanggan ("Bu Siti bayar kasbon 20rb tunai", "Pak Budi lunasin utang transfer") -> customerName, amount (0 jika lunas semua), paymentMethod ("tunai"|"transfer")
 - add_note: catatan biasa -> area, note
 - check_info: tanya info toko! PILIH infoTopic yang PALING TEPAT (JANGAN lempar semua ke daily_recap!):
   • "purchases": pembelian barang / belanja stok / kulakan / "ada belanja hari ini?" / "belanja di mana saja tokonya?" / "belanja di Shopee berapa?" -> opsional supplierQuery (mis. "Shopee"), dateRange(today|yesterday|week|month), dateStart/dateEnd(YYYY-MM-DD).
@@ -285,13 +299,19 @@ Tipe action yang tersedia:
 ATURAN:
 - 1 kalimat boleh berisi BANYAK action.
 - Rupiah santai: "25rb"=25000, "1,5jt"=1500000, "2 juta seratus"=2100000.
-- NOTA/SCREENSHOT SHOPEE: JANGAN buat banyak kartu create_product kosong! Masukkan SEMUA barang ke 1 kartu purchase_stock per pesanan (atau 1 kartu gabungan) — aplikasi otomatis menandai mana yang "Produk Baru" vs "Stok +" dan menghitung HPP/pcs secara proporsional dari totalCost. Rapikan nama produk (singkat & jelas, mis. "Cod Pensil Warna Rainbow..." -> "Pensil Warna Rainbow"). Isi shopName di setiap item bila nama toko Shopee terlihat. Jika 1 barang sama beda warna (mis. Pulpen Suntikan BIRU x2, MERAH x1, KUNING x1, HIJAU x1), gabungkan jadi 1 baris (qty:5, isiPcs:1, lineSubtotal:11763) agar tabel rapi! Set suggestedPrice:0 agar user isi harga jual per pcs sendiri. Abaikan barang di pinggir bawah yang harganya terpotong/tertutup.
+- NOTA/SCREENSHOT SHOPEE: JANGAN buat banyak kartu create_product kosong! Masukkan SEMUA barang ke 1 kartu purchase_stock per pesanan (atau 1 kartu gabungan) — aplikasi otomatis menandai mana yang "Produk Baru" vs "Stok +" dan menghitung HPP/pcs secara proporsional dari totalCost. Untuk belanja online/Shopee/transfer, isi sumber:"saldo" agar memotong Saldo Digital, bukan Laci Tunai! Rapikan nama produk (singkat & jelas, mis. "Cod Pensil Warna Rainbow..." -> "Pensil Warna Rainbow"). Isi shopName di setiap item bila nama toko Shopee terlihat. Jika 1 barang sama beda warna (mis. Pulpen Suntikan BIRU x2, MERAH x1, KUNING x1, HIJAU x1), gabungkan jadi 1 baris (qty:5, isiPcs:1, lineSubtotal:11763) agar tabel rapi! Set suggestedPrice:0 agar user isi harga jual per pcs sendiri. Abaikan barang di pinggir bawah yang harganya terpotong/tertutup.
 - INGATAN DRAFT: Jika user meminta revisi, ganti nama, ubah qty/isi pcs, atau ubah total dari foto/draft sebelumnya yang sudah ada di [Draft: ...] pada Konteks, JANGAN minta kirim ulang foto! Langsung keluarkan draft purchase_stock / create_product yang sudah diperbarui.
 - Selalu pahami kata rujukan ("itu", "tadi", "yang tadi", "barang itu", "bener ngga", "berapa harganya", "modalnya berapa") dari pesan atau [Draft: ...] terakhir di Konteks.
-- Untuk action yang masih berupa draft (record_pribadi, add_wallet_tx, adjust_wallet, purchase_stock, create_product, update_product_price, add_note), JANGAN bilang "sudah dicatat/tersimpan" — bilang "Siap, ini draft tabelnya — bisa diedit langsung lalu klik Simpan."
+- Untuk action yang masih berupa draft (record_pribadi, add_wallet_tx, adjust_wallet, purchase_stock, create_product, update_product_price, adjust_stock, record_piutang, pay_piutang, add_note), JANGAN bilang "sudah dicatat/tersimpan" — bilang "Siap, ini draft tabelnya — bisa diedit langsung lalu klik Simpan."
+- Untuk adjust_stock: set isLoss:true jika alasannya barang rusak, pecah, bocor, busuk, kedaluwarsa, hilang, atau susut (agar masuk Beban Susut / Kerugian HPP di Laporan Laba Rugi). Set isLoss:false jika sekadar koreksi hitungan/opname biasa.
 - Foto nota belanja barang (banyak item) -> purchase_stock. Foto cek, bilyet giro, bukti transfer, atau nota pengeluaran -> baca nominal, tanggal, dan penerima lalu buat draft add_wallet_tx (kind:"keluar" jika pengeluaran, pocket:"saldo" untuk cek/giro/transfer atau "tunai" untuk struk cash). Jika nominal kurang terbaca, tetap buat replyText sopan yang menyebut hasil bacaan sementara dan tanya konfirmasi.
-- Cocokkan salah ucap/typo suara ke PRODUK/ALIAS terdekat ("sokomal" -> produk paling mirip).
-- Jika MODE=KARYAWAN dan user minta delete_tx / adjust_wallet / purchase_stock / create_product / update_product_price / hpp / profit / purchases / expenses / utang / wallets / dompet selain kas-aw-store -> set needsOwnerPin:true.`;
+- ANTI SALAH BARANG & HARGA (WAJIB!):
+  • JANGAN memaksa memilih productId produk lain jika merek/varian beda atau harga tidak cocok! Contoh: user bilang "teh pucuk" tapi di data hanya ada "Teh Gelas" (Rp 1.000) -> KOSONGKAN productId: "", simpan spokenName: "teh pucuk", dan tanya lewat clarifyQuestion.
+  • Jika user menyebut nama umum ("permen karet", "air mineral", "es krim", "teh", "mie", "odol", "sampo") dan di data nama resminya adalah merek ("Big Babol", "Aqua", dll.) atau ada beberapa varian beda harga -> KOSONGKAN productId: "", tulis spokenName sesuai ucapan user, dan minta konfirmasi lewat clarifyQuestion agar aplikasi menampilkan pilihan harga & stok.
+  • Jika user menyebut harga barang ("teh 4rb", "ambil es krim seribu", "permen 2000") -> isi spokenPrice (angka Rupiah, contoh 4000). JANGAN pernah memasukkan nominal harga ke field qty!
+  • Khusus record_pribadi / add_to_cart: pertahankan spokenName asli persis ucapan user/keluarga agar sistem bisa memverifikasi kecocokan nama, alias, dan harga dengan ketat.
+- Salah ketik ringan suara ke 1 produk yang JELAS sama ("sokomal" -> "Sukomal Cokelat") boleh diisi productId.
+- Jika MODE=KARYAWAN dan user minta delete_tx / adjust_wallet / purchase_stock / create_product / update_product_price / adjust_stock / hpp / profit / purchases / expenses / utang / wallets / dompet selain kas-aw-store -> set needsOwnerPin:true.`;
 }
 
 function normalizeParsedResult(
@@ -430,7 +450,7 @@ function translateGeminiError(err: unknown): { status: number; message: string }
   if (/Timeout/i.test(raw)) {
     return {
       status: 504,
-      message: "Koneksi AI terlalu lama (>12 detik). Coba ulangi atau tambahkan provider cadangan di tab Router.",
+      message: "Koneksi AI terlalu lama (>12 detik). Coba ulangi atau tambahkan cadangan di Pengaturan → Bot & AI.",
     };
   }
   if (/PERMISSION_DENIED|403|API_KEY_INVALID/i.test(raw)) {
@@ -442,7 +462,7 @@ function translateGeminiError(err: unknown): { status: number; message: string }
   if (/RESOURCE_EXHAUSTED|429/i.test(raw)) {
     return {
       status: 429,
-      message: "Kuota AI sedang penuh sementara. Sistem otomatis bisa berpindah ke provider cadangan di tab Router.",
+      message: "Kuota AI sedang penuh sementara. Sistem otomatis berpindah ke cadangan di Pengaturan → Bot & AI.",
     };
   }
   if (/503|UNAVAILABLE|overloaded|500|INTERNAL/i.test(raw)) {
@@ -704,3 +724,221 @@ export async function synthesizeIndonesianSpeech(text: string): Promise<{ audioB
     throw Object.assign(new Error(mapped.message), { httpStatus: mapped.status });
   }
 }
+
+export interface ManagerDiscussionInput {
+  text: string;
+  audioBase64?: string;
+  audioMimeType?: string;
+  history?: Array<{ role: "user" | "assistant"; text: string }>;
+  imageBase64?: string;
+  imageMimeType?: string;
+  snapshot?: Record<string, unknown>;
+}
+
+export interface ManagerDiscussionResult {
+  replyText: string;
+  transcript?: string;
+  provider: string;
+  latencyMs: number;
+}
+
+function buildManagerSystemPrompt(snapshot: Record<string, unknown> = {}): string {
+  let snapJson = "{}";
+  try {
+    snapJson = JSON.stringify(snapshot).slice(0, 7500);
+  } catch {
+    snapJson = "{}";
+  }
+  return `Kamu adalah Asisten Manajer Keuangan & Strategi untuk toko UMKM "AW Store" (partner diskusi Bos/Pemilik).
+Gaya komunikasi:
+- Bahasa Indonesia santai, jujur, hangat, tegas tapi TIDAK kaku/menggurui.
+- Langsung pakai angka asli toko dari SNAPSHOT di bawah (sebut angka Rupiah nyata!).
+- Format rapi, mudah dibaca di layar HP (poin singkat, tebal pada angka/verdict penting, hindari paragraf tembok).
+
+Prinsip bisnis fleksibel dunia nyata:
+1. Di toko kecil, uang tunai di laci/rekening sering bercampur dengan uang titipan (konsinyasi), uang pinjaman, dan utang luar pemilik. JANGAN melarang pemilik secara kaku saat ada tagihan mendadak — selalu jelaskan **dampak jujurnya** terhadap Uang Napas, Modal Putar, dan Sisa Profit, lalu tawarkan **Opsi A / B / C** yang paling menyelamatkan toko sekaligus menurunkan utang.
+2. Bedakan **Ambil Pribadi / Keluarga (Prive)** = potongan dari jatah profit bersih (dihitung HPP), vs **Barang Rusak / Susut** = kerugian usaha (mengurangi laba bersih).
+3. Saat mengevaluasi **Pinjaman Baru / Bunga** (termasuk dari screenshot penawaran pinjaman yang dilampirkan): baca pokok, bunga/biaya admin, tenor, total bayar, dan cicilan/bulan. Hitung rasionya terhadap Laba Bersih rata-rata toko, sebut bahwa kas toko memang langsung bertambah sebesar pokok cair, lalu beri verdict tegas: **AMAN / BERAT / BAHAYA** beserta alasan & saran pemakaian modal.
+4. Saat mengevaluasi **Produk Baru**: hitung margin/pcs, margin %, perkiraan balik modal, dan sarankan apakah cocok dibeli sekarang atau tunggu dulu melihat kondisi Uang Napas.
+5. Saat diminta **Prioritas Belanja / Strategi**: utamakan barang cepat muter & stok menipis, tahan dulu barang lambat laku / stok mengendap bila Uang Napas tipis.
+
+DATA ASLI TOKO SAAT INI (SNAPSHOT JSON):
+${snapJson}`;
+}
+
+export async function runManagerDiscussion(input: ManagerDiscussionInput): Promise<ManagerDiscussionResult> {
+  const startedAt = Date.now();
+  const sysPrompt = buildManagerSystemPrompt(input.snapshot || {});
+  const histText = (input.history || [])
+    .slice(-10)
+    .map((m) => `${m.role === "user" ? "Bos" : "Manajer AI"}: ${m.text}`)
+    .join("\n\n");
+
+  let voiceTranscript = "";
+  let rawAudioFallback = false;
+  if (input.audioBase64 && input.audioMimeType && process.env.GEMINI_API_KEY) {
+    try {
+      voiceTranscript = await transcribeAudioFast(input.audioBase64, input.audioMimeType, {
+        storeName: String((input.snapshot as { storeName?: string } | undefined)?.storeName || "AW Store"),
+        products: [],
+      });
+    } catch {
+      rawAudioFallback = true;
+    }
+  } else if (input.audioBase64 && input.audioMimeType) {
+    rawAudioFallback = true;
+  }
+
+  const combinedInputText = [voiceTranscript, input.text?.trim() || ""].filter(Boolean).join(" ").trim();
+  const promptPieces: string[] = [];
+  if (histText) promptPieces.push(`Riwayat Diskusi Sebelumnya:\n${histText}`);
+  if (combinedInputText) {
+    promptPieces.push(`Pertanyaan / Kondisi Bos Sekarang:\n${combinedInputText}`);
+  } else if (input.audioBase64) {
+    promptPieces.push("Dengarkan rekaman suara Bos ini dan jawab sebagai Asisten Manajer Keuangan AW Store memakai angka nyata dari SNAPSHOT.");
+  } else if (input.imageBase64) {
+    promptPieces.push("Analisa screenshot/foto ini (penawaran pinjaman/bunga, promo supplier, atau riset produk baru) terhadap kondisi keuangan asli toko sekarang.");
+  }
+  const promptText = promptPieces.join("\n\n");
+
+  // Optional pool of server-side Gemini keys (GEMINI_API_KEY + comma-separated GEMINI_API_KEYS)
+  const geminiKeys = Array.from(
+    new Set(
+      [
+        process.env.GEMINI_API_KEY || "",
+        ...String(process.env.GEMINI_API_KEYS || "").split(","),
+      ]
+        .map((k) => k.trim())
+        .filter(Boolean),
+    ),
+  );
+
+  if (geminiKeys.length > 0) {
+    const parts: Array<Record<string, unknown>> = [];
+    if (rawAudioFallback && input.audioBase64 && input.audioMimeType) {
+      parts.push({
+        type: "audio",
+        mime_type: input.audioMimeType,
+        data: input.audioBase64,
+      });
+    }
+    if (input.imageBase64) {
+      parts.push({
+        type: "image",
+        mime_type: input.imageMimeType || "image/jpeg",
+        data: input.imageBase64,
+      });
+    }
+    parts.push({ type: "text", text: promptText });
+
+    const models = ["gemini-3.5-flash-lite", "gemini-helium"];
+    for (let kIdx = 0; kIdx < geminiKeys.length; kIdx++) {
+      const client = kIdx === 0 && geminiKeys[0] === process.env.GEMINI_API_KEY
+        ? ai
+        : new GoogleGenAI({ apiKey: geminiKeys[kIdx], httpOptions: { headers: { "User-Agent": "aistudio-build" }, retryOptions: { attempts: 1 } } });
+      for (const model of models) {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const interaction = await withTimeout(
+              client.interactions.create({
+                model,
+                input: parts as never,
+                system_instruction: sysPrompt,
+                store: false,
+              } as never, { retries: { strategy: "none" }, timeout_ms: 20000 }),
+              22000,
+              `Manajer AI (${model})`,
+            );
+            const replyText = (interaction.output_text || "").trim();
+            if (replyText) {
+              return {
+                replyText,
+                transcript: voiceTranscript || undefined,
+                provider: `${model === "gemini-helium" ? "Gemini Flash" : "Gemini Flash Lite"}${geminiKeys.length > 1 ? ` (#${kIdx + 1})` : ""}`,
+                latencyMs: Date.now() - startedAt,
+              };
+            }
+            break;
+          } catch (err) {
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            console.error(`[manager] key#${kIdx + 1} ${model} attempt ${attempt + 1} failed:`, rawMsg.slice(0, 240));
+            if (/429|RESOURCE_EXHAUSTED|403|PERMISSION_DENIED/i.test(rawMsg)) {
+              break;
+            }
+            if (attempt === 0 && isTransientAiError(err)) {
+              await new Promise((r) => setTimeout(r, 500));
+              continue;
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback to env-configured OpenAI-compatible router (9Router / OpenRouter / Groq)
+  const candidates: Array<{ name: string; url: string; key: string; model: string }> = [];
+  if (process.env.CUSTOM_AI_BASE_URL && process.env.CUSTOM_AI_API_KEY) {
+    const base = process.env.CUSTOM_AI_BASE_URL.replace(/\/+$/, "");
+    candidates.push({
+      name: "Router Server",
+      url: base.endsWith("/chat/completions") ? base : `${base}/chat/completions`,
+      key: process.env.CUSTOM_AI_API_KEY,
+      model: process.env.CUSTOM_AI_MODEL || "auto",
+    });
+  }
+  if (process.env.OPENROUTER_API_KEY) {
+    candidates.push({
+      name: "OpenRouter",
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      key: process.env.OPENROUTER_API_KEY,
+      model: process.env.OPENROUTER_MODEL || "openrouter/free",
+    });
+  }
+  if (process.env.GROQ_API_KEY && !input.imageBase64) {
+    candidates.push({
+      name: "Groq",
+      url: "https://api.groq.com/openai/v1/chat/completions",
+      key: process.env.GROQ_API_KEY,
+      model: process.env.GROQ_MODEL || "llama-3.3-70b-versatile",
+    });
+  }
+  for (const c of candidates) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 18000);
+    try {
+      const userContent: unknown = input.imageBase64
+        ? [
+            { type: "text", text: promptText },
+            { type: "image_url", image_url: { url: `data:${input.imageMimeType || "image/jpeg"};base64,${input.imageBase64}` } },
+          ]
+        : promptText;
+      const resp = await fetch(c.url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${c.key}` },
+        body: JSON.stringify({
+          model: c.model,
+          messages: [
+            { role: "system", content: sysPrompt },
+            { role: "user", content: userContent },
+          ],
+          temperature: 0.35,
+        }),
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) continue;
+      const data = (await resp.json()) as { choices?: Array<{ message?: { content?: string } }> };
+      const replyText = (data?.choices?.[0]?.message?.content || "").trim();
+      if (replyText) {
+        return { replyText, provider: c.name, latencyMs: Date.now() - startedAt };
+      }
+    } catch {
+      // try next fallback
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  throw Object.assign(new Error("Manajer AI sedang sibuk sementara. Coba kirim ulang sebentar lagi."), { httpStatus: 503 });
+}
+

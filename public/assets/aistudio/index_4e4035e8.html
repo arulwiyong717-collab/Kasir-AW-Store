@@ -654,7 +654,9 @@ function dkComputeTxDeltas(tx, sign = 1) {
   }
   const mult = (tx.kind === "masuk" ? 1 : -1) * s;
   let c = 0, d = 0;
-  if (tx.pocket === "campur") {
+  if (tx.fromKasir && (tx.storeSumber === "modal" || tx.storeSumber === "cadangan")) {
+    c = Math.max(0, Math.round(Number(tx.cashAmount) || 0));
+  } else if (tx.pocket === "campur") {
     c = Math.max(0, Math.round(Number(tx.cashAmount) || 0));
     d = Math.max(0, Math.round(Number(tx.digitalAmount) || 0));
   } else if (tx.pocket === "digital") {
@@ -1095,7 +1097,7 @@ async function dkDeleteWallet(wallet) {
   await rtdb.ref(`dompet-keuangan/wallets/${wallet.id}`).remove();
 }
 
-async function dkAdjustWalletBalance(wallet, newCash, newDigital, recordTx, extraNote) {
+async function dkAdjustWalletBalance(wallet, newCash, newDigital, recordTx, extraNote, txDate) {
   if (!wallet) return;
   const targetCash = Math.round(Number(newCash) || 0);
   const targetDigital = Math.round(Number(newDigital) || 0);
@@ -1114,7 +1116,7 @@ async function dkAdjustWalletBalance(wallet, newCash, newDigital, recordTx, extr
   }
   if (recordTx && (cashDelta !== 0 || digitalDelta !== 0)) {
     const id = "tx-" + uid();
-    const date = todayStr();
+    const date = (txDate && /^\d{4}-\d{2}-\d{2}$/.test(String(txDate))) ? String(txDate) : todayStr();
     const ym = date.slice(0, 7);
     const baseNote = `Tunai ${cashDelta >= 0 ? "+" : ""}${rupiah(cashDelta)} · Saldo ${digitalDelta >= 0 ? "+" : ""}${rupiah(digitalDelta)}`;
     const cleanExtra = String(extraNote || "").trim();
@@ -1132,15 +1134,21 @@ async function dkAdjustWalletBalance(wallet, newCash, newDigital, recordTx, extr
 async function dkSaveTx(newTxInput, editingTx, wallets, onAddKas, onDeleteKasById) {
   const date = newTxInput.date || todayStr();
   const ym = date.slice(0, 7);
-  const id = (editingTx && editingTx.id) || ("tx-" + uid());
+  const id = (editingTx && editingTx.id && !editingTx.fromKasir) ? editingTx.id : ("tx-" + uid());
   if (editingTx) {
-    const revDeltas = dkComputeTxDeltas(editingTx, -1);
-    await dkApplyDeltas(revDeltas, wallets);
-    if (editingTx.linkedKasDate && editingTx.linkedKasId && onDeleteKasById) {
-      await onDeleteKasById(editingTx.linkedKasDate, editingTx.linkedKasId);
+    if (editingTx.fromKasir && editingTx.linkedKasDate && editingTx.linkedKasId && onDeleteKasById) {
+      const delRes = await onDeleteKasById(editingTx.linkedKasDate, editingTx.linkedKasId, { skipDompet: false });
+      if (!delRes || !delRes.reversedDompet) {
+        await dkApplyDeltas(dkComputeTxDeltas(editingTx, -1), wallets);
+      }
+    } else {
+      await dkApplyDeltas(dkComputeTxDeltas(editingTx, -1), wallets);
+      if (editingTx.linkedKasDate && editingTx.linkedKasId && onDeleteKasById) {
+        await onDeleteKasById(editingTx.linkedKasDate, editingTx.linkedKasId, { skipDompet: true });
+      }
     }
     const oldYm = (editingTx.date || todayStr()).slice(0, 7);
-    if (oldYm !== ym) {
+    if (oldYm !== ym || editingTx.id !== id) {
       await rtdb.ref(`dompet-keuangan/tx/${oldYm}/${editingTx.id}`).remove();
     }
   }
@@ -1153,6 +1161,10 @@ async function dkSaveTx(newTxInput, editingTx, wallets, onAddKas, onDeleteKasByI
     updatedAt: new Date().toISOString(),
   };
   delete tx.syncToKas;
+  delete tx.fromKasir;
+  delete tx.storeSumber;
+  delete tx.jumlahLaci;
+  delete tx.nonLaciAmount;
   if (newTxInput.syncToKas && (tx.kind === "masuk" || tx.kind === "keluar") && tx.walletId === DK_DEFAULT_WALLET_ID && onAddKas) {
     const totalAmt = dkTxAmountTotal(tx);
     const kasKat = dkMapToKasKategori(tx.kind, tx.category);
@@ -1178,9 +1190,16 @@ async function dkSaveTx(newTxInput, editingTx, wallets, onAddKas, onDeleteKasByI
 async function dkDeleteTx(tx, wallets, onDeleteKasById) {
   if (!tx) return;
   const ym = (tx.date || todayStr()).slice(0, 7);
-  await dkApplyDeltas(dkComputeTxDeltas(tx, -1), wallets);
-  if (tx.linkedKasDate && tx.linkedKasId && onDeleteKasById) {
-    await onDeleteKasById(tx.linkedKasDate, tx.linkedKasId);
+  if (tx.fromKasir && tx.linkedKasDate && tx.linkedKasId && onDeleteKasById) {
+    const delRes = await onDeleteKasById(tx.linkedKasDate, tx.linkedKasId, { skipDompet: false });
+    if (!delRes || !delRes.reversedDompet) {
+      await dkApplyDeltas(dkComputeTxDeltas(tx, -1), wallets);
+    }
+  } else {
+    await dkApplyDeltas(dkComputeTxDeltas(tx, -1), wallets);
+    if (tx.linkedKasDate && tx.linkedKasId && onDeleteKasById) {
+      await onDeleteKasById(tx.linkedKasDate, tx.linkedKasId, { skipDompet: true });
+    }
   }
   await rtdb.ref(`dompet-keuangan/tx/${ym}/${tx.id}`).remove();
 }
@@ -1197,16 +1216,24 @@ async function dkMirrorStoreKasTx(entry, dateStr) {
   const ym = String(dateStr).slice(0, 7);
   const amt = Math.round(Number(entry.jumlah) || 0);
   if (amt <= 0) return;
-  const pocket = entry.sumber === "saldo" ? "digital" : "cash";
+  const storeSumber = DOMPET_KUNCI.indexOf(entry.sumber) >= 0 ? entry.sumber : "laci";
+  const lp = laciPart(entry);
+  const pocket = storeSumber === "saldo" ? "digital" : "cash";
+  const cashAmt = storeSumber === "saldo" ? lp : (storeSumber === "laci" ? amt : lp);
+  const digAmt = storeSumber === "saldo" ? Math.max(0, amt - lp) : 0;
+  const nonLaciAmt = (storeSumber === "modal" || storeSumber === "cadangan") ? Math.max(0, amt - lp) : 0;
   const txId = "kas-" + entry.id;
   const tx = {
     id: txId,
     kind: entry.type === "masuk" ? "masuk" : "keluar",
     walletId: DK_DEFAULT_WALLET_ID,
     pocket,
+    storeSumber,
+    jumlahLaci: lp,
+    nonLaciAmount: nonLaciAmt,
     amount: amt,
-    cashAmount: pocket === "cash" ? amt : 0,
-    digitalAmount: pocket === "digital" ? amt : 0,
+    cashAmount: cashAmt,
+    digitalAmount: digAmt,
     category: entry.kategori || (entry.type === "masuk" ? "Pemasukan Toko" : "Pengeluaran Toko"),
     note: entry.keterangan || (entry.supplier ? `Supplier: ${entry.supplier}` : ""),
     date: dateStr,
@@ -1216,7 +1243,7 @@ async function dkMirrorStoreKasTx(entry, dateStr) {
     linkedKasDate: dateStr,
     linkedKasId: entry.id,
     fromKasir: true,
-    ...(dkShouldExcludeMirrorFromReport(entry.kategori) ? { excludeReport: true } : {}),
+    ...((dkShouldExcludeMirrorFromReport(entry.kategori) || (nonLaciAmt > 0 && lp === 0)) ? { excludeReport: true } : {}),
   };
   try { await rtdb.ref(`dompet-keuangan/tx/${ym}/${txId}`).set(tx); } catch (e) {}
 }
@@ -1449,7 +1476,7 @@ function DkTxModal({ wallets, initialTx, presetKind, presetWalletId, presetPocke
   const [customCat, setCustomCat] = useState("");
   const [note, setNote] = useState(initialTx ? (initialTx.note || "") : "");
   const [date, setDate] = useState(initialTx ? (initialTx.date || todayStr()) : todayStr());
-  const [syncToKas, setSyncToKas] = useState(!!karyawanOnly);
+  const [syncToKas, setSyncToKas] = useState(Boolean(karyawanOnly || (initialTx && initialTx.linkedKasId && initialTx.walletId === DK_DEFAULT_WALLET_ID)));
   const [showMore, setShowMore] = useState(false);
   const [pickerMode, setPickerMode] = useState(null); // null | "wallet" | "toWallet" | "category"
   const [showKeypad, setShowKeypad] = useState(true);
@@ -3884,9 +3911,12 @@ async function fetchGroupRange(group, startStr, endStr) {
     let q = rtdb.ref(group).orderByKey();
     if (startStr) q = q.startAt(startStr);
     if (endStr) q = q.endAt(endStr);
-    const snap = await q.once("value");
+    const snap = await Promise.race([
+      q.once("value"),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("fetchGroupRange timeout")), 2500)),
+    ]);
     const out = {};
-    if (!snap.exists()) return out;
+    if (!snap || !snap.exists()) return out;
     snap.forEach((child) => { try { const arr = JSON.parse(child.val()); if (Array.isArray(arr)) out[child.key] = arr; } catch (e) {} });
     return out;
   } catch (e) { return null; }
@@ -3901,10 +3931,11 @@ async function fetchSalesForRange(startStr, endStr) {
     const grp = await fetchGroupRange("transaksi", dates[0], dates[dates.length - 1]);
     if (grp) { dates.forEach((d) => { if (grp[d]) all = all.concat(grp[d].map((t) => ({ ...t, _date: d }))); }); return all; }
   }
-  for (const d of dates) {
-    try { const res = await window.storage.get(`transaksi:${d}`, true); if (res) all = all.concat(JSON.parse(res.value).map((t) => ({ ...t, _date: d }))); }
-    catch (e) {}
-  }
+  const rows = await Promise.all(dates.map(async (d) => {
+    try { const res = await window.storage.get(`transaksi:${d}`, true); return res ? JSON.parse(res.value).map((t) => ({ ...t, _date: d })) : []; }
+    catch (e) { return []; }
+  }));
+  rows.forEach((arr) => { if (arr.length) all = all.concat(arr); });
   return all;
 }
 
@@ -3916,10 +3947,11 @@ async function fetchKasForRange(startStr, endStr) {
     const grp = await fetchGroupRange("kas", dates[0], dates[dates.length - 1]);
     if (grp) { dates.forEach((d) => { if (grp[d]) all = all.concat(grp[d].map((k) => ({ ...k, _date: d }))); }); return all; }
   }
-  for (const d of dates) {
-    try { const res = await window.storage.get(`kas:${d}`, true); if (res) all = all.concat(JSON.parse(res.value).map((k) => ({ ...k, _date: d }))); }
-    catch (e) {}
-  }
+  const rows = await Promise.all(dates.map(async (d) => {
+    try { const res = await window.storage.get(`kas:${d}`, true); return res ? JSON.parse(res.value).map((k) => ({ ...k, _date: d })) : []; }
+    catch (e) { return []; }
+  }));
+  rows.forEach((arr) => { if (arr.length) all = all.concat(arr); });
   return all;
 }
 
@@ -4018,11 +4050,28 @@ function awGroupPurchases(hppRecords, kasEntries, supplierFilter) {
 // tiap ada penjualan/retur, tapi belum ada tempat buat lihatnya di UI — cuma "terkubur" di Firebase).
 async function fetchKonsinyasiForRange(startStr, endStr) {
   const dates = dateRangeList(startStr, endStr);
-  let terjual = [], retur = [];
-  for (const d of dates) {
-    try { const res = await window.storage.get(`konsinyasi-terjual:${d}`, true); if (res) terjual = terjual.concat(JSON.parse(res.value)); } catch (e) {}
-    try { const res = await window.storage.get(`konsinyasi-retur:${d}`, true); if (res) retur = retur.concat(JSON.parse(res.value)); } catch (e) {}
+  if (dates.length > 1) {
+    const [grpT, grpR] = await Promise.all([
+      fetchGroupRange("konsinyasi-terjual", dates[0], dates[dates.length - 1]),
+      fetchGroupRange("konsinyasi-retur", dates[0], dates[dates.length - 1]),
+    ]);
+    if (grpT || grpR) {
+      let terjual = [], retur = [];
+      dates.forEach((d) => {
+        if (grpT && grpT[d]) terjual = terjual.concat(grpT[d]);
+        if (grpR && grpR[d]) retur = retur.concat(grpR[d]);
+      });
+      return { terjual, retur };
+    }
   }
+  const rows = await Promise.all(dates.map(async (d) => {
+    let t = [], r = [];
+    try { const res = await window.storage.get(`konsinyasi-terjual:${d}`, true); if (res) t = JSON.parse(res.value); } catch (e) {}
+    try { const res = await window.storage.get(`konsinyasi-retur:${d}`, true); if (res) r = JSON.parse(res.value); } catch (e) {}
+    return { t, r };
+  }));
+  let terjual = [], retur = [];
+  rows.forEach((x) => { if (x.t.length) terjual = terjual.concat(x.t); if (x.r.length) retur = retur.concat(x.r); });
   return { terjual, retur };
 }
 
@@ -4032,10 +4081,35 @@ async function fetchKonsinyasiForRange(startStr, endStr) {
 async function fetchPribadiForRange(startStr, endStr) {
   const dates = dateRangeList(startStr, endStr);
   let all = [];
-  for (const d of dates) {
-    try { const res = await window.storage.get(`pribadi:${d}`, true); if (res) all = all.concat(JSON.parse(res.value).map((e) => ({ ...e, _date: d }))); }
-    catch (e) {}
+  if (dates.length > 1) {
+    const grp = await fetchGroupRange("pribadi", dates[0], dates[dates.length - 1]);
+    if (grp) { dates.forEach((d) => { if (grp[d]) all = all.concat(grp[d].map((e) => ({ ...e, _date: d }))); }); return all; }
   }
+  const rows = await Promise.all(dates.map(async (d) => {
+    try { const res = await window.storage.get(`pribadi:${d}`, true); return res ? JSON.parse(res.value).map((e) => ({ ...e, _date: d })) : []; }
+    catch (e) { return []; }
+  }));
+  rows.forEach((arr) => { if (arr.length) all = all.concat(arr); });
+  return all;
+}
+
+function awDetectShrinkageReason(note) {
+  const s = String(note || "").toLowerCase();
+  return /\b(rusak|pecah|bocor|busuk|basi|hilang|kedaluwarsa|kadaluarsa|expired|exp|sobek|hancur|tumpah|susut|dimakan tikus|cacat)\b/.test(s);
+}
+
+async function fetchSusutForRange(startStr, endStr) {
+  const dates = dateRangeList(startStr, endStr);
+  let all = [];
+  if (dates.length > 1) {
+    const grp = await fetchGroupRange("susut-stok", dates[0], dates[dates.length - 1]);
+    if (grp) { dates.forEach((d) => { if (grp[d]) all = all.concat(grp[d].map((e) => ({ ...e, _date: d }))); }); return all; }
+  }
+  const rows = await Promise.all(dates.map(async (d) => {
+    try { const res = await window.storage.get(`susut-stok:${d}`, true); return res ? JSON.parse(res.value).map((e) => ({ ...e, _date: d })) : []; }
+    catch (e) { return []; }
+  }));
+  rows.forEach((arr) => { if (arr.length) all = all.concat(arr); });
   return all;
 }
 
@@ -4690,7 +4764,7 @@ const TABS = [
   { id: "dompet", label: "Keuangan", icon: "wallet" },
   { id: "tutupbuku", label: "Tutup Buku", icon: "calendar" },
   { id: "catatan", label: "Catatan", icon: "note" },
-  { id: "cadangan", label: "Cadangan & Impor/Ekspor", icon: "download" },
+  { id: "cadangan", label: "Pengaturan & Data", icon: "download" },
 ];
 
 
@@ -4757,10 +4831,10 @@ function StaffManager({ staffList, onAdd, onUpdate, onRemove }) {
             h("button", { onClick: () => onRemove(s.id), title: "Hapus karyawan ini", style: { flexShrink: 0, width: 30, height: 30, borderRadius: 6, border: `1px solid ${COLORS.danger}`, color: COLORS.danger, background: "#fff", display: "flex", alignItems: "center", justifyContent: "center" } }, h(Icon, { name: "trash2", size: 13 })),
           )),
         ),
-    h("div", { style: { display: "flex", gap: 8 } },
-      h("input", { value: nama, onChange: (e) => setNama(e.target.value), placeholder: "Nama karyawan baru", style: { flex: "1 1 120px", padding: "8px 10px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 13, minWidth: 0 } }),
-      h("input", { value: pin, onChange: (e) => setPin(e.target.value.replace(/\D/g, "")), placeholder: "PIN (opsional)", inputMode: "numeric", style: { width: 90, padding: "8px 10px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 13 } }),
-      h("button", { onClick: submit, disabled: !nama.trim(), style: { padding: "8px 14px", borderRadius: 6, border: "none", background: COLORS.teal, color: "#fff", fontWeight: 600, fontSize: 13, opacity: !nama.trim() ? 0.5 : 1 } }, "+ Tambah"),
+    h("div", { style: { display: "flex", flexWrap: "wrap", gap: 8 } },
+      h("input", { value: nama, onChange: (e) => setNama(e.target.value), placeholder: "Nama karyawan baru", style: { flex: "1 1 130px", padding: "8px 10px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 13, minWidth: 0 } }),
+      h("input", { value: pin, onChange: (e) => setPin(e.target.value.replace(/\D/g, "")), placeholder: "PIN (opsional)", inputMode: "numeric", style: { flex: "0 1 104px", minWidth: 88, padding: "8px 10px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 13 } }),
+      h("button", { onClick: submit, disabled: !nama.trim(), style: { flex: "1 1 auto", whiteSpace: "nowrap", padding: "8px 14px", borderRadius: 6, border: "none", background: COLORS.teal, color: "#fff", fontWeight: 600, fontSize: 13, opacity: !nama.trim() ? 0.5 : 1 } }, "+ Tambah"),
     ),
     h("div", { style: { fontSize: 11.5, color: COLORS.sub, marginTop: 8 } }, "PIN boleh dikosongkan (kasir itu tinggal dipilih namanya saat Buka Shift, tanpa perlu masukkan PIN). Isi PIN kalau mau kasir tsb wajib verifikasi identitas dulu."),
   );
@@ -4773,6 +4847,14 @@ function CadanganTab({ kasirTampilan, onChangeKasirTampilan, layarPenuh, onChang
   const [logoUploading, setLogoUploading] = useState(false);
   const [logoErr, setLogoErr] = useState("");
   const [logoUrlDraft, setLogoUrlDraft] = useState("");
+  const [includeRouterKeys, setIncludeRouterKeys] = useState(false);
+  const [secTab, setSecTab] = useState(() => {
+    try { return localStorage.getItem("aw-settings-sec") || "toko"; } catch (e) { return "toko"; }
+  });
+  const pickSecTab = (id) => {
+    setSecTab(id);
+    try { localStorage.setItem("aw-settings-sec", id); } catch (e) {}
+  };
   const handleLogoFile = async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
@@ -4813,83 +4895,93 @@ function CadanganTab({ kasirTampilan, onChangeKasirTampilan, layarPenuh, onChang
     }
   };
   const daysSince = lastExportAt ? Math.floor((Date.now() - new Date(lastExportAt).getTime()) / 86400000) : null;
-  const cardStyle = { background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: 16 };
-  return h("div", { style: { display: "flex", flexDirection: "column", gap: 14 } },
-    backupMsg ? h("div", { style: { background: "#E7F3E8", color: COLORS.teal, padding: 10, borderRadius: 8, fontSize: 13 } }, backupMsg) : null,
+  const cardStyle = { background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 12, padding: 16 };
+  const sectionTabs = [
+    { id: "toko", label: "Toko & Struk", sub: "Logo, nama, alamat, footer" },
+    { id: "tampilan", label: "Tampilan", sub: "Gaya kasir & layar penuh" },
+    { id: "tim", label: "Tim & Akses", sub: "PIN bos, kasir, stok minus" },
+    { id: "notif", label: "Bot & AI", sub: "Telegram & asisten suara" },
+    { id: "data", label: "Data & Backup", sub: "JSON, Excel, rapikan data" },
+  ];
+  const openAiDrawerTab = (tabName) => {
+    window.dispatchEvent(new CustomEvent("aw-ai-open-tab", { detail: tabName || "log" }));
+  };
 
-    h("div", { style: cardStyle },
-      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Tampilan Kasir (perangkat ini)"),
-      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Pilihan ini hanya berlaku di HP/laptop yang sedang dipakai — perangkat lain boleh beda. Cara kerja & data kasir sama persis, yang beda cuma tampilannya."),
-      h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-        [{ v: "modern", label: "Modern (kartu foto)" }, { v: "sid", label: "Mirip SID Retail Pro (tabel)" }].map((o) => {
-          const sel = (kasirTampilan || "modern") === o.v;
-          return h("button", { key: o.v, onClick: () => onChangeKasirTampilan && onChangeKasirTampilan(o.v), style: { flex: "1 1 200px", padding: "10px 12px", borderRadius: 8, border: `1px solid ${sel ? COLORS.teal : COLORS.border}`, background: sel ? COLORS.teal : "#fff", color: sel ? "#fff" : COLORS.ink, fontWeight: 600, fontSize: 13 } }, o.label);
+  return h("div", { style: { display: "flex", flexDirection: "column", gap: 12 } },
+    backupMsg ? h("div", { style: { background: "#E7F3E8", color: COLORS.tealDark, padding: "10px 12px", borderRadius: 10, fontSize: 13, fontWeight: 600 } }, backupMsg) : null,
+
+    // Clean segmented category bar — eliminates endless vertical scrolling
+    h("div", { style: { background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 12, padding: 10 } },
+      h("div", { style: { display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 8, marginBottom: 8, flexWrap: "wrap" } },
+        h("div", { style: { fontWeight: 700, fontSize: 15, color: COLORS.ink } }, "Pengaturan"),
+        h("div", { style: { fontSize: 12, color: COLORS.sub } }, (sectionTabs.find((t) => t.id === secTab) || sectionTabs[0]).sub),
+      ),
+      h("div", {
+        role: "tablist",
+        "aria-label": "Kategori pengaturan",
+        style: {
+          display: "flex",
+          flexWrap: "wrap",
+          gap: 6,
+        },
+      },
+        sectionTabs.map((t) => {
+          const active = secTab === t.id;
+          return h("button", {
+            key: t.id,
+            type: "button",
+            role: "tab",
+            "aria-selected": active,
+            onClick: () => pickSecTab(t.id),
+            style: {
+              flex: "1 1 118px",
+              minHeight: 40,
+              padding: "8px 10px",
+              borderRadius: 8,
+              border: `1px solid ${active ? COLORS.teal : COLORS.border}`,
+              background: active ? COLORS.teal : COLORS.bg,
+              color: active ? "#fff" : COLORS.ink,
+              fontWeight: active ? 700 : 600,
+              fontSize: 12.5,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              cursor: "pointer",
+            },
+          }, t.label);
         }),
       ),
-      h("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${COLORS.border}`, display: "flex", flexDirection: "column", gap: 10 } },
-        h("label", { style: { display: "flex", alignItems: "flex-start", gap: 10, fontSize: 13, minHeight: 36, cursor: "pointer" } },
-          h("input", { type: "checkbox", checked: !!jagaLayarNyala, onChange: (e) => onChangeJagaLayarNyala && onChangeJagaLayarNyala(e.target.checked), style: { width: 20, height: 20, marginTop: 2 } }),
-          h("span", null, "Cegah layar HP/tablet mati sendiri saat di tab Kasir (opsional — biarkan mati agar layar awet; layar penuh tetap bisa aktif lagi saat dinyalakan).")),
-        !isStandalone ? h(React.Fragment, null,
-          h("label", { style: { display: "flex", alignItems: "flex-start", gap: 10, fontSize: 13, minHeight: 36, cursor: "pointer" } },
-            h("input", { type: "checkbox", checked: !!layarPenuh, onChange: (e) => onChangeLayarPenuh && onChangeLayarPenuh(e.target.checked), style: { width: 20, height: 20, marginTop: 2 } }),
-            h("span", null, "Otomatis masuk layar penuh browser saat tab Kasir diketuk (aktif kembali otomatis setelah layar tablet bangun dari tidur). Matikan ini jika tidak ingin notifikasi hitam Chrome muncul.")),
-          h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-            h("button", { type: "button", onClick: onToggleFullscreen, style: { minHeight: 44, padding: "0 16px", borderRadius: 8, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, fontWeight: 700, fontSize: 13 } }, isFs ? "Keluar layar penuh sekarang" : "Masuk layar penuh sekarang"),
-            canInstallPwa ? h("button", { type: "button", onClick: onInstallPwa, style: { minHeight: 44, padding: "0 16px", borderRadius: 8, border: "none", background: COLORS.teal, color: "#fff", fontWeight: 700, fontSize: 13 } }, "Instal Aplikasi ke Layar Utama") : null,
-          ),
-          h("div", { style: { background: "#EEF6F3", border: `1px solid #B7D8CE`, borderRadius: 8, padding: "10px 12px", fontSize: 12, color: COLORS.ink, lineHeight: 1.5 } },
-            h("div", { style: { fontWeight: 700, color: COLORS.tealDark, marginBottom: 3 } }, "Supaya layar penuh PERMANEN & bebas popup hitam Chrome di Tablet/HP:"),
-            "Kotak hitam \"Tarik dari atas...\" itu bawaan keamanan Android Chrome saat memakai layar penuh browser biasa (tidak bisa disembunyikan oleh website). Solusi permanennya: buka di Chrome lalu ketuk menu ",
-            h("b", null, "\u22EE \u2192 \"Tambahkan ke layar utama\" / \"Instal aplikasi\""),
-            ", lalu buka Kasir AW Store dari ikon aplikasi di layar utama. Layar akan selalu penuh walau tablet mati/nyala & tanpa popup hitam."),
-        ) : h("div", { style: { background: "#E7F3E8", border: `1px solid #A7D7B1`, borderRadius: 8, padding: "10px 12px", fontSize: 12.5, color: "#14532D", fontWeight: 600 } },
-          "Sudah berjalan sebagai Aplikasi Layar Utama (layar penuh permanen tanpa popup hitam browser)."),
-      ),
-      (kasirTampilan === "sid") ? h("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${COLORS.border}`, display: "flex", flexDirection: "column", gap: 14 } },
-        h("div", null,
-          h("div", { style: { fontWeight: 600, fontSize: 13, marginBottom: 6 } }, "Kalau barang yang sama diketik / di-scan lagi"),
-          h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-            [{ v: false, label: "Gabung (jumlah bertambah)" }, { v: true, label: "Baris baru di bawahnya" }].map((o) => {
-              const sel = !!sidOpsi.barisBaru === o.v;
-              return h("button", { key: String(o.v), onClick: () => onChangeSidOpsi && onChangeSidOpsi({ barisBaru: o.v }), style: { flex: "1 1 180px", padding: "9px 10px", borderRadius: 8, border: `1px solid ${sel ? COLORS.teal : COLORS.border}`, background: sel ? COLORS.teal : "#fff", color: sel ? "#fff" : COLORS.ink, fontWeight: 600, fontSize: 12.5 } }, o.label);
-            }),
-          ),
-        ),
-        h("label", { style: { display: "flex", alignItems: "flex-start", gap: 8, fontSize: 13 } },
-          h("input", { type: "checkbox", checked: !!sidOpsi.ubahHarga, onChange: (e) => onChangeSidOpsi && onChangeSidOpsi({ ubahHarga: e.target.checked }), style: { marginTop: 3 } }),
-          h("span", null, "Harga boleh diubah di halaman kasir. Sama atau lebih tinggi dari harga asli boleh, lebih rendah ditolak.")),
-      ) : null,
     ),
 
-    h("div", { style: cardStyle },
-      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Pengaturan Toko & Struk"),
-      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Nama, logo, alamat, no. HP/WA, dan catatan bawah ini dipakai di header aplikasi dan semua struk belanja (cetak biasa, printer Bluetooth, dan WA Struk)."),
-      h("div", { style: { marginBottom: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", background: COLORS.bg, border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: 10 } },
-        h("div", { style: { width: 64, height: 64, borderRadius: 10, background: "#fff", border: `1px solid ${COLORS.border}`, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", flexShrink: 0 } },
+    // === 1. TOKO & STRUK ===
+    secTab === "toko" ? h("div", { style: cardStyle },
+      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Identitas Toko & Struk"),
+      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 12 } }, "Dipakai di header aplikasi, cetak struk biasa, printer Bluetooth, dan WA Struk."),
+      h("div", { style: { marginBottom: 12, display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", paddingBottom: 12, borderBottom: `1px solid ${COLORS.border}` } },
+        h("div", { style: { width: 64, height: 64, borderRadius: 10, background: COLORS.bg, border: `1px solid ${COLORS.border}`, display: "flex", alignItems: "center", justifyContent: "center", overflow: "hidden", flexShrink: 0 } },
           logoToko
             ? h("img", { src: logoToko, alt: "Logo toko", style: { width: "100%", height: "100%", objectFit: "contain" } })
             : h(Icon, { name: "imageoff", size: 22, color: COLORS.sub })),
         h("div", { style: { flex: "1 1 200px", minWidth: 0 } },
-          h("div", { style: { fontWeight: 700, fontSize: 12.5, marginBottom: 4 } }, "Logo Toko (tampil di atas struk)"),
+          h("div", { style: { fontWeight: 700, fontSize: 12.5, marginBottom: 6 } }, "Logo Toko"),
           h("div", { style: { display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 6 } },
-            h("button", { type: "button", disabled: logoUploading, onClick: () => logoRef.current && logoRef.current.click(), style: { padding: "6px 12px", borderRadius: 8, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, fontWeight: 600, fontSize: 12 } }, logoUploading ? "Mengunggah..." : (logoToko ? "Ganti Logo" : "Upload Logo")),
-            logoToko ? h("button", { type: "button", onClick: () => onChangeStoreInfo && onChangeStoreInfo({ logoToko: "" }), style: { padding: "6px 10px", borderRadius: 8, border: `1px solid ${COLORS.danger}`, background: "#fff", color: COLORS.danger, fontWeight: 600, fontSize: 12 } }, "Hapus") : null,
+            h("button", { type: "button", disabled: logoUploading, onClick: () => logoRef.current && logoRef.current.click(), style: { minHeight: 36, padding: "0 12px", borderRadius: 8, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, fontWeight: 600, fontSize: 12, cursor: "pointer" } }, logoUploading ? "Mengunggah..." : (logoToko ? "Ganti Logo" : "Upload Logo")),
+            logoToko ? h("button", { type: "button", onClick: () => onChangeStoreInfo && onChangeStoreInfo({ logoToko: "" }), style: { minHeight: 36, padding: "0 10px", borderRadius: 8, border: `1px solid ${COLORS.danger}`, background: "#fff", color: COLORS.danger, fontWeight: 600, fontSize: 12, cursor: "pointer" } }, "Hapus") : null,
             h("input", { ref: logoRef, type: "file", accept: "image/*", style: { display: "none" }, onChange: handleLogoFile }),
           ),
           h("div", { style: { display: "flex", gap: 6 } },
-            h("input", { value: logoUrlDraft, onChange: (e) => setLogoUrlDraft(e.target.value), placeholder: "Atau tempel URL logo (https://...)", style: { flex: 1, minWidth: 0, padding: "5px 8px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 12 } }),
-            h("button", { type: "button", disabled: !logoUrlDraft.trim(), onClick: () => { onChangeStoreInfo && onChangeStoreInfo({ logoToko: logoUrlDraft.trim() }); setLogoUrlDraft(""); }, style: { padding: "5px 10px", borderRadius: 6, border: "none", background: COLORS.teal, color: "#fff", fontSize: 11.5, fontWeight: 700, opacity: logoUrlDraft.trim() ? 1 : 0.45 } }, "Pakai"),
+            h("input", { value: logoUrlDraft, onChange: (e) => setLogoUrlDraft(e.target.value), placeholder: "Atau tempel URL logo (https://...)", style: { flex: 1, minWidth: 0, padding: "6px 8px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 12 } }),
+            h("button", { type: "button", disabled: !logoUrlDraft.trim(), onClick: () => { onChangeStoreInfo && onChangeStoreInfo({ logoToko: logoUrlDraft.trim() }); setLogoUrlDraft(""); }, style: { padding: "6px 12px", borderRadius: 6, border: "none", background: COLORS.teal, color: "#fff", fontSize: 12, fontWeight: 700, opacity: logoUrlDraft.trim() ? 1 : 0.45, cursor: "pointer" } }, "Pakai"),
           ),
           logoErr ? h("div", { style: { fontSize: 11, color: COLORS.danger, marginTop: 4 } }, logoErr) : null,
         ),
       ),
-      h(FormField, { label: "Nama Toko", value: namaToko, onChange: onChangeNamaToko }),
-      h("div", { style: { marginTop: 10 } },
-        h(FormField, { label: "Alamat Toko (tampil di struk)", value: alamatToko, placeholder: "Jl. Contoh No. 12, Kota", onChange: (v) => onChangeStoreInfo && onChangeStoreInfo({ alamatToko: v }) }),
+      h("div", { style: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10 } },
+        h(FormField, { label: "Nama Toko", value: namaToko, onChange: onChangeNamaToko }),
+        h(FormField, { label: "No. HP / WhatsApp Toko", value: telpToko, placeholder: "0812-3456-7890", onChange: (v) => onChangeStoreInfo && onChangeStoreInfo({ telpToko: v }) }),
       ),
       h("div", { style: { marginTop: 10 } },
-        h(FormField, { label: "No. HP / WhatsApp Toko (tampil di struk)", value: telpToko, placeholder: "0812-3456-7890", onChange: (v) => onChangeStoreInfo && onChangeStoreInfo({ telpToko: v }) }),
+        h(FormField, { label: "Alamat Toko", value: alamatToko, placeholder: "Jl. Contoh No. 12, Kota", onChange: (v) => onChangeStoreInfo && onChangeStoreInfo({ alamatToko: v }) }),
       ),
       h("div", { style: { marginTop: 10 } },
         h("label", { style: { fontSize: 12, color: COLORS.sub, display: "block", marginBottom: 4 } }, "Catatan Bawah Struk (Footer)"),
@@ -4901,69 +4993,148 @@ function CadanganTab({ kasirTampilan, onChangeKasirTampilan, layarPenuh, onChang
           style: { width: "100%", padding: 9, borderRadius: 8, border: `1px solid ${COLORS.border}`, fontSize: 13, boxSizing: "border-box" },
         }),
       ),
-      h("div", { style: { marginTop: 10 } },
-        h(FormField, { label: "PIN Pemilik (opsional)", type: "password", value: ownerPin, onChange: (v) => onChangeOwnerPin(v.replace(/\D/g, "")) }),
-        h("div", { style: { fontSize: 11.5, color: COLORS.sub, marginTop: 4 } }, "Kalau diisi, PIN ini wajib dimasukkan untuk membuka Mode Bos, menghapus/mengedit transaksi di Riwayat Transaksi saat Mode Karyawan, dan \"Reset Total Data\" di bawah."),
-      ),
-      h("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${COLORS.border}` } },
-        h("label", { style: { display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 600 } },
-          h("input", { type: "checkbox", checked: !!izinkanStokMinusGlobal, onChange: (e) => onChangeIzinkanStokMinusGlobal(e.target.checked) }),
-          "Mode Longgar: izinkan jual SEMUA barang walau stok 0/minus"),
-        h("div", { style: { fontSize: 11.5, color: COLORS.sub, marginTop: 4 } }, "Nyalakan ini kalau data stok lagi banyak yang meleset (mis. abis impor dari sumber lain) dan belum sempat dicek satu-satu. Stok tetap tercatat & tetap kelihatan di tab Stok (termasuk yang minus), cuma tidak lagi memblokir penjualan. Kalau cuma mau longgarkan barang tertentu saja, matikan ini dan pakai centang \"Izinkan jual walau stok 0/minus\" di form edit barang masing-masing."),
-      ),
-    ),
+    ) : null,
 
-    h("div", { style: cardStyle },
-      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Karyawan & PIN Kasir"),
-      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Daftarkan nama kasir yang kerja di toko ini. Kalau daftar ini terisi, saat \"Buka Shift\" nama kasir dipilih dari sini (bukan ketik bebas) — supaya rekap \"per Kasir\" di tab Laporan akurat dan bisa dipertanggungjawabkan."),
-      h(StaffManager, { staffList, onAdd: onAddStaff, onUpdate: onUpdateStaff, onRemove: onRemoveStaff }),
-    ),
-
-    window.AWTelegramSettingsCard ? h(window.AWTelegramSettingsCard, { buildDailyRecapText }) : null,
-
-    h("div", { style: cardStyle },
-      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Cadangan Data (Backup)"),
-      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } },
-        lastExportAt ? `Terakhir dicadangkan: ${new Date(lastExportAt).toLocaleString("id-ID")} (${daysSince} hari lalu)` : "Belum pernah dicadangkan."),
-      h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 12, fontSize: 12, color: COLORS.sub } },
-        h("span", null, "Ingatkan tiap"),
-        h("select", { value: backupIntervalDays, onChange: (e) => onChangeInterval(Number(e.target.value)), style: { padding: "5px 8px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 12 } },
-          h("option", { value: 1 }, "1 hari"), h("option", { value: 2 }, "2 hari"), h("option", { value: 3 }, "3 hari"), h("option", { value: 7 }, "7 hari")),
-        h("span", null, "sekali")),
+    // === 2. TAMPILAN PERANGKAT ===
+    secTab === "tampilan" ? h("div", { style: cardStyle },
+      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Gaya Kasir (perangkat ini saja)"),
+      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Setiap HP/tablet boleh punya tampilan berbeda — data kasir tetap sama persis."),
       h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-        h("button", { onClick: onFullExport, disabled: exporting, style: { display: "flex", alignItems: "center", gap: 6, background: COLORS.teal, color: "#fff", border: "none", borderRadius: 8, padding: "10px 14px", fontWeight: 600, fontSize: 13 } },
-          h(Icon, { name: "download", size: 15 }), exporting ? "Memproses..." : "Cadangkan Sekarang (JSON)"),
-        h("button", { onClick: () => restoreRef.current.click(), disabled: restoring, style: { display: "flex", alignItems: "center", gap: 6, background: "#fff", color: COLORS.ink, border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "10px 14px", fontWeight: 600, fontSize: 13 } },
-          h(Icon, { name: "upload", size: 15 }), restoring ? "Memulihkan..." : "Pulihkan dari File Cadangan"),
-        h("input", { ref: restoreRef, type: "file", accept: "application/json", style: { display: "none" }, onChange: (e) => e.target.files[0] && onRestore(e.target.files[0]) }))),
+        [{ v: "modern", label: "Modern (kartu foto)" }, { v: "sid", label: "Mirip SID Retail Pro (tabel)" }].map((o) => {
+          const sel = (kasirTampilan || "modern") === o.v;
+          return h("button", { key: o.v, type: "button", onClick: () => onChangeKasirTampilan && onChangeKasirTampilan(o.v), style: { flex: "1 1 200px", minHeight: 44, padding: "10px 12px", borderRadius: 8, border: `1px solid ${sel ? COLORS.teal : COLORS.border}`, background: sel ? COLORS.teal : "#fff", color: sel ? "#fff" : COLORS.ink, fontWeight: 600, fontSize: 13, cursor: "pointer" } }, o.label);
+        }),
+      ),
+      (kasirTampilan === "sid") ? h("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${COLORS.border}`, display: "flex", flexDirection: "column", gap: 12 } },
+        h("div", null,
+          h("div", { style: { fontWeight: 600, fontSize: 13, marginBottom: 6 } }, "Saat barang yang sama diketik / di-scan lagi"),
+          h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+            [{ v: false, label: "Gabung (jumlah bertambah)" }, { v: true, label: "Baris baru di bawahnya" }].map((o) => {
+              const sel = !!sidOpsi.barisBaru === o.v;
+              return h("button", { key: String(o.v), type: "button", onClick: () => onChangeSidOpsi && onChangeSidOpsi({ barisBaru: o.v }), style: { flex: "1 1 180px", minHeight: 42, padding: "8px 10px", borderRadius: 8, border: `1px solid ${sel ? COLORS.teal : COLORS.border}`, background: sel ? COLORS.teal : "#fff", color: sel ? "#fff" : COLORS.ink, fontWeight: 600, fontSize: 12.5, cursor: "pointer" } }, o.label);
+            }),
+          ),
+        ),
+        h("label", { style: { display: "flex", alignItems: "flex-start", gap: 10, fontSize: 13, cursor: "pointer" } },
+          h("input", { type: "checkbox", checked: !!sidOpsi.ubahHarga, onChange: (e) => onChangeSidOpsi && onChangeSidOpsi({ ubahHarga: e.target.checked }), style: { width: 18, height: 18, marginTop: 2 } }),
+          h("span", null, "Boleh ubah harga di kasir (sama/lebih tinggi diperbolehkan, lebih rendah ditolak).")),
+      ) : null,
+      h("div", { style: { marginTop: 14, paddingTop: 12, borderTop: `1px solid ${COLORS.border}`, display: "flex", flexDirection: "column", gap: 10 } },
+        h("div", { style: { fontWeight: 700, fontSize: 13.5 } }, "Layar Tablet / HP"),
+        h("label", { style: { display: "flex", alignItems: "flex-start", gap: 10, fontSize: 13, cursor: "pointer" } },
+          h("input", { type: "checkbox", checked: !!jagaLayarNyala, onChange: (e) => onChangeJagaLayarNyala && onChangeJagaLayarNyala(e.target.checked), style: { width: 20, height: 20, marginTop: 1 } }),
+          h("span", null, "Cegah layar mati sendiri saat membuka tab Kasir.")),
+        !isStandalone ? h(React.Fragment, null,
+          h("label", { style: { display: "flex", alignItems: "flex-start", gap: 10, fontSize: 13, cursor: "pointer" } },
+            h("input", { type: "checkbox", checked: !!layarPenuh, onChange: (e) => onChangeLayarPenuh && onChangeLayarPenuh(e.target.checked), style: { width: 20, height: 20, marginTop: 1 } }),
+            h("span", null, "Otomatis layar penuh saat tab Kasir diketuk.")),
+          h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+            h("button", { type: "button", onClick: onToggleFullscreen, style: { minHeight: 44, padding: "0 16px", borderRadius: 8, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, fontWeight: 700, fontSize: 13, cursor: "pointer" } }, isFs ? "Keluar Layar Penuh" : "Masuk Layar Penuh"),
+            canInstallPwa ? h("button", { type: "button", onClick: onInstallPwa, style: { minHeight: 44, padding: "0 16px", borderRadius: 8, border: "none", background: COLORS.teal, color: "#fff", fontWeight: 700, fontSize: 13, cursor: "pointer" } }, "Instal ke Layar Utama") : null,
+          ),
+          h("div", { style: { fontSize: 12, color: COLORS.sub, lineHeight: 1.45 } },
+            "Tips bebas popup hitam Chrome: ketuk menu ", h("b", null, "\u22EE \u2192 Tambahkan ke layar utama"), ", lalu buka dari ikon di layar utama."),
+        ) : h("div", { style: { fontSize: 12.5, color: "#14532D", fontWeight: 600 } },
+          "Aktif sebagai Aplikasi Layar Utama (layar penuh permanen)."),
+      ),
+    ) : null,
 
-    h("div", { style: cardStyle },
-      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Impor & Ekspor Barang (Excel)"),
-      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } },
-        "Impor dari file Excel/CSV apa pun, termasuk hasil ekspor dari SID Retail Pro — kolomnya akan coba ditebak otomatis dari judul kolom, lalu Mas tinggal cek/koreksi pemetaannya sebelum impor."),
-      h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
-        h("button", { onClick: () => excelRef.current.click(), style: { display: "flex", alignItems: "center", gap: 6, background: COLORS.teal, color: "#fff", border: "none", borderRadius: 8, padding: "10px 14px", fontWeight: 600, fontSize: 13 } },
-          h(Icon, { name: "upload", size: 15 }), "Impor dari Excel/CSV"),
-        h("input", { ref: excelRef, type: "file", accept: ".xlsx,.xls,.csv", style: { display: "none" }, onChange: (e) => e.target.files[0] && onExcelFile(e.target.files[0]) }),
-        h("button", { onClick: onExportExcel, style: { display: "flex", alignItems: "center", gap: 6, background: "#fff", color: COLORS.ink, border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "10px 14px", fontWeight: 600, fontSize: 13 } },
-          h(Icon, { name: "download", size: 15 }), "Ekspor Barang ke Excel"))),
+    // === 3. TIM & AKSES ===
+    secTab === "tim" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 12 } },
+      h("div", { style: cardStyle },
+        h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Keamanan & Aturan Jual"),
+        h("div", { style: { marginTop: 8 } },
+          h(FormField, { label: "PIN Pemilik / Mode Bos (opsional)", type: "password", value: ownerPin, onChange: (v) => onChangeOwnerPin(v.replace(/\D/g, "")) }),
+          h("div", { style: { fontSize: 11.5, color: COLORS.sub, marginTop: 4 } }, "Wajib diisi untuk membuka data laba/HPP/belanja di Mode Karyawan, hapus transaksi, dan Reset Total."),
+        ),
+        h("div", { style: { marginTop: 12, paddingTop: 12, borderTop: `1px solid ${COLORS.border}` } },
+          h("label", { style: { display: "flex", alignItems: "flex-start", gap: 10, fontSize: 13, fontWeight: 600, cursor: "pointer" } },
+            h("input", { type: "checkbox", checked: !!izinkanStokMinusGlobal, onChange: (e) => onChangeIzinkanStokMinusGlobal(e.target.checked), style: { width: 18, height: 18, marginTop: 2 } }),
+            h("span", null, "Mode Longgar: izinkan jual semua barang walau stok 0 / minus")),
+          h("div", { style: { fontSize: 11.5, color: COLORS.sub, marginTop: 4 } }, "Stok tetap tercatat di tab Stok, hanya tidak memblokir kasir saat data belum sempat opname."),
+        ),
+      ),
+      h("div", { style: cardStyle },
+        h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Karyawan & PIN Kasir"),
+        h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Daftar kasir untuk dipilih saat Buka Shift agar laporan per kasir rapi."),
+        h(StaffManager, { staffList, onAdd: onAddStaff, onUpdate: onUpdateStaff, onRemove: onRemoveStaff }),
+      ),
+    ) : null,
 
-    h("div", { style: cardStyle },
-      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Perbaikan Data: Kas \"Hantu\" dari Servis Terhapus"),
-      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } },
-        "Servis yang dihapus SEBELUM perbaikan bug (versi lama) meninggalkan catatan Kas kategori \"Modal Servis\"/\"Nota Servis\" yang tidak nyambung ke servis manapun lagi — tapi tetap kehitung di Laporan Laba Rugi & Kas, seolah masih ada. Alat ini mencari catatan seperti itu di SEMUA tanggal, lalu bisa dihapus sekaligus."),
-      h("button", { onClick: onCariKasHantu, style: { display: "flex", alignItems: "center", gap: 6, background: "#fff", color: COLORS.tealDark, border: `1px solid ${COLORS.tealDark}`, borderRadius: 8, padding: "10px 14px", fontWeight: 600, fontSize: 13 } },
-        h(Icon, { name: "search", size: 15 }), " Cari Kas \"Hantu\" (Servis)")),
+    // === 4. BOT & AI ===
+    secTab === "notif" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 12 } },
+      h("div", { style: cardStyle },
+        h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Asisten AI AW Store"),
+        h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10, lineHeight: 1.45 } },
+          "Buka Mode Manajer, kelola Kamus Alias barang, atau rapikan riwayat asisten. Pengaturan API Key Router AI ada tepat di bawah kartu ini."),
+        h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+          h("button", { type: "button", onClick: () => openAiDrawerTab("manager"), style: { minHeight: 42, padding: "0 14px", borderRadius: 8, border: "none", background: COLORS.tealDark, color: "#fff", fontWeight: 700, fontSize: 12.5, cursor: "pointer" } }, "Mode Manajer"),
+          h("button", { type: "button", onClick: () => openAiDrawerTab("alias"), style: { minHeight: 42, padding: "0 14px", borderRadius: 8, border: `1px solid ${COLORS.teal}`, background: "#fff", color: COLORS.teal, fontWeight: 700, fontSize: 12.5, cursor: "pointer" } }, "Kamus Alias"),
+          h("button", { type: "button", onClick: () => openAiDrawerTab("log"), style: { minHeight: 42, padding: "0 14px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: "#fff", color: COLORS.ink, fontWeight: 600, fontSize: 12.5, cursor: "pointer" } }, "Riwayat & Duplikat"),
+        ),
+      ),
+      window.AWRouterSettingsCard ? h(window.AWRouterSettingsCard, null) : null,
+      window.AWTelegramSettingsCard ? h(window.AWTelegramSettingsCard, { buildDailyRecapText }) : null,
+    ) : null,
 
-    h("div", { style: { fontSize: 12, color: COLORS.sub, padding: "0 4px" } },
-      "Cara kerja cadangan: tombol \"Cadangkan Sekarang (JSON)\" mengunduh SATU file JSON berisi semua data toko (produk, foto, transaksi, piutang, kas, servis, supplier, pelanggan, dst) ke perangkat ini — tidak disimpan di server mana pun, murni file lokal. File itu yang dipindahkan/di-upload sendiri oleh Mas (WhatsApp/Drive/email) sebagai salinan kedua. Kalau nanti aplikasi ini dipasang di laptop/HP lain, tinggal buka tab ini, pilih \"Pulihkan dari File Cadangan\", pilih file JSON tadi — seluruh data akan sama persis seperti saat dicadangkan, tidak ada yang berubah atau tertumpuk, selama perangkat baru itu masih kosong/baru. Data lama di perangkat baru (kalau ada) akan ditimpa oleh isi file cadangan ini, bukan digabung."),
+    // === 5. DATA & BACKUP ===
+    secTab === "data" ? h("div", { style: { display: "flex", flexDirection: "column", gap: 12 } },
+      h("div", { style: cardStyle },
+        h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Cadangan Lengkap (JSON)"),
+        h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } },
+          lastExportAt ? `Terakhir dicadangkan: ${new Date(lastExportAt).toLocaleString("id-ID")} (${daysSince} hari lalu)` : "Belum pernah dicadangkan."),
+        h("div", { style: { display: "flex", alignItems: "center", gap: 8, marginBottom: 10, fontSize: 12, color: COLORS.sub } },
+          h("span", null, "Pengingat tiap"),
+          h("select", { value: backupIntervalDays, onChange: (e) => onChangeInterval(Number(e.target.value)), style: { padding: "6px 8px", borderRadius: 6, border: `1px solid ${COLORS.border}`, fontSize: 12 } },
+            h("option", { value: 1 }, "1 hari"), h("option", { value: 2 }, "2 hari"), h("option", { value: 3 }, "3 hari"), h("option", { value: 7 }, "7 hari")),
+        ),
+        h("label", { style: { display: "flex", alignItems: "flex-start", gap: 8, fontSize: 12, color: COLORS.ink, marginBottom: 12, cursor: "pointer" } },
+          h("input", { type: "checkbox", checked: includeRouterKeys, onChange: (e) => setIncludeRouterKeys(e.target.checked), style: { width: 16, height: 16, marginTop: 1 } }),
+          h("span", null, "Sertakan API Key Router (khusus simpan pribadi — jangan bagikan file jika dicentang)")),
+        h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+          h("button", { type: "button", onClick: () => onFullExport(includeRouterKeys), disabled: exporting, style: { display: "flex", alignItems: "center", gap: 6, minHeight: 44, background: COLORS.teal, color: "#fff", border: "none", borderRadius: 8, padding: "0 14px", fontWeight: 600, fontSize: 13, cursor: "pointer" } },
+            h(Icon, { name: "download", size: 15 }), exporting ? "Memproses..." : "Cadangkan Sekarang"),
+          h("button", { type: "button", onClick: () => restoreRef.current.click(), disabled: restoring, style: { display: "flex", alignItems: "center", gap: 6, minHeight: 44, background: "#fff", color: COLORS.ink, border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "0 14px", fontWeight: 600, fontSize: 13, cursor: "pointer" } },
+            h(Icon, { name: "upload", size: 15 }), restoring ? "Memulihkan..." : "Pulihkan JSON"),
+          h("input", { ref: restoreRef, type: "file", accept: "application/json", style: { display: "none" }, onChange: (e) => e.target.files[0] && onRestore(e.target.files[0]) }),
+        ),
+        h("details", { style: { marginTop: 10, fontSize: 12, color: COLORS.sub } },
+          h("summary", { style: { cursor: "pointer", fontWeight: 600, color: COLORS.tealDark } }, "Cara kerja cadangan & pindah perangkat"),
+          h("div", { style: { marginTop: 6, lineHeight: 1.5 } },
+            "File JSON mencakup seluruh data toko & Asisten AI (produk, foto, transaksi, kas, dompet, servis, titipan, susut stok, utang luar, Kamus Alias, riwayat AI, diskusi Manajer & pengaturan). Simpan salinannya ke Drive/WhatsApp; saat pindah perangkat gunakan \"Pulihkan JSON\"."),
+        ),
+      ),
 
-    h("div", { style: { ...cardStyle, border: `1px solid ${COLORS.danger}`, background: "#FDF3F2" } },
-      h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4, color: COLORS.danger } }, "Zona Bahaya"),
-      h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } },
-        "Kosongkan SEMUA data toko dan mulai dari nol lagi, seperti baru install — cocok kalau mau data uji-coba dibersihkan sebelum benar-benar dipakai jualan. Wajib cadangkan data dulu sebelum ini, karena efeknya permanen dan berlaku di semua perangkat."),
-      h("button", { onClick: onOpenReset, style: { display: "flex", alignItems: "center", gap: 6, background: "#fff", color: COLORS.danger, border: `1px solid ${COLORS.danger}`, borderRadius: 8, padding: "10px 14px", fontWeight: 600, fontSize: 13 } },
-        h(Icon, { name: "trash2", size: 15 }), " Reset Total Data")),
+      h("div", { style: cardStyle },
+        h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Impor & Ekspor Barang (Excel)"),
+        h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Dukung file Excel/CSV termasuk ekspor SID Retail Pro."),
+        h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+          h("button", { type: "button", onClick: () => excelRef.current.click(), style: { display: "flex", alignItems: "center", gap: 6, minHeight: 44, background: COLORS.teal, color: "#fff", border: "none", borderRadius: 8, padding: "0 14px", fontWeight: 600, fontSize: 13, cursor: "pointer" } },
+            h(Icon, { name: "upload", size: 15 }), "Impor Excel/CSV"),
+          h("input", { ref: excelRef, type: "file", accept: ".xlsx,.xls,.csv", style: { display: "none" }, onChange: (e) => e.target.files[0] && onExcelFile(e.target.files[0]) }),
+          h("button", { type: "button", onClick: onExportExcel, style: { display: "flex", alignItems: "center", gap: 6, minHeight: 44, background: "#fff", color: COLORS.ink, border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "0 14px", fontWeight: 600, fontSize: 13, cursor: "pointer" } },
+            h(Icon, { name: "download", size: 15 }), "Ekspor Excel"),
+        ),
+      ),
+
+      h("div", { style: cardStyle },
+        h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4 } }, "Perbaikan Data"),
+        h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Bersihkan catatan ganda atau sisa servis yang sudah dihapus."),
+        h("div", { style: { display: "flex", gap: 8, flexWrap: "wrap" } },
+          h("button", { type: "button", onClick: onCariKasHantu, style: { display: "flex", alignItems: "center", gap: 6, minHeight: 44, background: "#fff", color: COLORS.tealDark, border: `1px solid ${COLORS.tealDark}`, borderRadius: 8, padding: "0 14px", fontWeight: 600, fontSize: 13, cursor: "pointer" } },
+            h(Icon, { name: "search", size: 15 }), "Cari Kas Hantu Servis"),
+          h("button", { type: "button", onClick: () => openAiDrawerTab("log"), style: { display: "flex", alignItems: "center", gap: 6, minHeight: 44, background: "#fff", color: COLORS.tealDark, border: `1px solid ${COLORS.tealDark}`, borderRadius: 8, padding: "0 14px", fontWeight: 600, fontSize: 13, cursor: "pointer" } },
+            "Rapikan Duplikat AI"),
+        ),
+      ),
+
+      h("div", { style: { ...cardStyle, border: `1px solid ${COLORS.danger}`, background: "#FDF3F2" } },
+        h("div", { style: { fontWeight: 700, fontSize: 14, marginBottom: 4, color: COLORS.danger } }, "Zona Bahaya"),
+        h("div", { style: { fontSize: 12, color: COLORS.sub, marginBottom: 10 } }, "Kosongkan seluruh data toko secara permanen. Cadangkan JSON dulu sebelum reset."),
+        h("button", { type: "button", onClick: onOpenReset, style: { display: "flex", alignItems: "center", gap: 6, minHeight: 44, background: "#fff", color: COLORS.danger, border: `1px solid ${COLORS.danger}`, borderRadius: 8, padding: "0 14px", fontWeight: 600, fontSize: 13, cursor: "pointer" } },
+          h(Icon, { name: "trash2", size: 15 }), "Reset Total Data"),
+      ),
+    ) : null,
   );
 }
 
@@ -5333,9 +5504,14 @@ function LaporanLabaRugi({
   totalOmzet, totalPerputaranSaldo, reportTotalNotaServis, reportTotalPemasukanLainUsaha, reportTotalPendapatan,
   totalHPP, reportTotalModalServis, reportTotalHPPGabungan, reportLabaKotor,
   reportBebanOperasionalList, reportTotalBebanOperasional, reportLabaUsaha,
+  totalSusutHpp = 0, reportSusut = [],
+  totalPribadiHargaJual = 0, totalPribadiHpp = 0, reportTotalPrive = 0,
 }) {
   const [pajak, setPajak] = useState("");
-  const labaBersih = reportLabaUsaha - (Number(pajak) || 0);
+  const labaUsahaSetelahSusut = reportLabaUsaha - (Number(totalSusutHpp) || 0);
+  const labaBersih = labaUsahaSetelahSusut - (Number(pajak) || 0);
+  const totalPrivePemilik = (Number(totalPribadiHpp) || 0) + (Number(reportTotalPrive) || 0);
+  const jatahAmanPemilik = labaBersih - totalPrivePemilik;
   // Margin = persentase laba terhadap Total Pendapatan — dijaga tidak "NaN%"/"Infinity%" kalau
   // pendapatan periode ini masih Rp0 (belum ada transaksi sama sekali).
   const marginKotor = reportTotalPendapatan > 0 ? (reportLabaKotor / reportTotalPendapatan) * 100 : 0;
@@ -5372,19 +5548,36 @@ function LaporanLabaRugi({
     reportTotalModalServis > 0 ? h("div", { style: rowStyle(true) }, h("span", null, "Modal Servis"), h("span", null, `(${rupiah(reportTotalModalServis)})`)) : null,
     subtotalBar("LABA KOTOR", reportLabaKotor, "#EFEDE4", COLORS.ink),
 
-    groupTitle("Beban Operasional"),
-    reportBebanOperasionalList.length === 0
-      ? h("div", { style: { fontSize: 12.5, color: COLORS.sub, padding: "2px 2px 6px 14px" } }, "Tidak ada beban operasional pada periode ini")
-      : reportBebanOperasionalList.map((e) => h("div", { key: e.id, style: { ...rowStyle(true), color: COLORS.sub } }, h("span", null, `${e.kategori}${e.keterangan ? ` \u00B7 ${e.keterangan}` : ""}`), h("span", null, `(${rupiah(e.jumlah)})`))),
-    h("div", { style: { ...rowStyle(true), fontWeight: 700, borderTop: `1px dashed ${COLORS.border}`, marginTop: 4, paddingTop: 6 } }, h("span", null, "Total Beban Operasional"), h("span", null, `(${rupiah(reportTotalBebanOperasional)})`)),
-    subtotalBar("LABA USAHA", reportLabaUsaha, "#FDF1DE", "#8A5A0B"),
+    groupTitle("Beban Operasional & Susut Stok"),
+    reportBebanOperasionalList.length === 0 && totalSusutHpp <= 0
+      ? h("div", { style: { fontSize: 12.5, color: COLORS.sub, padding: "2px 2px 6px 14px" } }, "Tidak ada beban operasional atau barang rusak pada periode ini")
+      : h(React.Fragment, null,
+          reportBebanOperasionalList.map((e) => h("div", { key: e.id, style: { ...rowStyle(true), color: COLORS.sub } }, h("span", null, `${e.kategori}${e.keterangan ? ` \u00B7 ${e.keterangan}` : ""}`), h("span", null, `(${rupiah(e.jumlah)})`))),
+          totalSusutHpp > 0 ? h("div", { style: { ...rowStyle(true), color: COLORS.danger, fontWeight: 600 } }, h("span", null, `Beban Susut / Barang Rusak (${reportSusut.length}x, HPP)`), h("span", null, `(${rupiah(totalSusutHpp)})`)) : null,
+        ),
+    h("div", { style: { ...rowStyle(true), fontWeight: 700, borderTop: `1px dashed ${COLORS.border}`, marginTop: 4, paddingTop: 6 } }, h("span", null, "Total Beban"), h("span", null, `(${rupiah(reportTotalBebanOperasional + totalSusutHpp)})`)),
+    subtotalBar("LABA USAHA", labaUsahaSetelahSusut, "#FDF1DE", "#8A5A0B"),
 
     h("div", { style: { display: "flex", alignItems: "center", gap: 10, marginTop: 8 } },
       h("div", { style: { flex: 1 } }, h(CurrencyInput, { label: "Pajak (opsional — isi manual kalau ada, kosongkan kalau tidak)", value: pajak, onChange: setPajak })),
     ),
     subtotalBar("LABA BERSIH", labaBersih, COLORS.teal, "#fff"),
 
-    h("div", { style: { fontSize: 11, color: COLORS.sub, lineHeight: 1.5, marginTop: 6 } },
+    // Pemisahan jujur: Ambil Pribadi / Keluarga (Prive) & Tarikan Tunai Pemilik memotong Jatah Profit Pemilik, BUKAN biaya toko!
+    h("div", { style: { marginTop: 12, borderRadius: 10, border: `1px solid ${jatahAmanPemilik >= 0 ? "#E9CFA0" : "#F1B7B2"}`, background: jatahAmanPemilik >= 0 ? "#FFF8EC" : "#FBEAE8", padding: "12px 14px" } },
+      h("div", { style: { fontWeight: 700, fontSize: 13, color: jatahAmanPemilik >= 0 ? "#8A5A0B" : COLORS.danger, marginBottom: 6 } }, "Jatah Aman Pemilik (Setelah Prive / Ambil Pribadi)"),
+      h("div", { style: rowStyle(false) }, h("span", null, "Laba Bersih Toko"), h("span", { style: { fontWeight: 600 } }, rupiah(labaBersih))),
+      h("div", { style: { ...rowStyle(false), color: COLORS.sub } }, h("span", null, `Ambil Pribadi / Keluarga (HPP)${totalPribadiHargaJual > 0 ? ` · nilai jual ${rupiah(totalPribadiHargaJual)}` : ""}`), h("span", null, `(${rupiah(totalPribadiHpp)})`)),
+      reportTotalPrive > 0 ? h("div", { style: { ...rowStyle(false), color: COLORS.sub } }, h("span", null, "Tarikan Tunai Pemilik / Bayar Utang"), h("span", null, `(${rupiah(reportTotalPrive)})`)) : null,
+      h("div", { style: { display: "flex", justifyContent: "space-between", fontWeight: 800, fontSize: 14, borderTop: `1px dashed ${jatahAmanPemilik >= 0 ? "#E0C088" : "#E6A39D"}`, paddingTop: 6, marginTop: 6, color: jatahAmanPemilik >= 0 ? "#123D3B" : COLORS.danger } },
+        h("span", null, jatahAmanPemilik >= 0 ? "Sisa Jatah Aman Ditarik" : "Modal Toko Terpakai Sementara"),
+        h("span", null, rupiah(jatahAmanPemilik)),
+      ),
+      h("div", { style: { fontSize: 11, color: COLORS.sub, lineHeight: 1.45, marginTop: 6 } },
+        "Ambil Pribadi dihitung pakai harga modal (HPP) dan memotong jatah profitmu — bukan mengurangi performa Laba Bersih toko. Beda dengan Barang Rusak / Susut di atas yang memang dihitung sebagai kerugian usaha."),
+    ),
+
+    h("div", { style: { fontSize: 11, color: COLORS.sub, lineHeight: 1.5, marginTop: 8 } },
       "Catatan: \"Belanja Produk (Stok)\" & \"Bayar Konsinyasi (Titipan)\" tidak dihitung sebagai beban di sini — itu cuma memindahkan uang jadi barang (aset), bukan ongkos barang yang sudah terjual (itu sudah kehitung sendiri lewat \"HPP Barang Terjual\", walau belinya bisa beda periode dari pas kejualnya). Uang yang keluar buat beli stok/bayar titipan tetap tercatat lengkap di panel \"Laporan Kas (Arus Kas)\" di bawah, karena uangnya memang beneran keluar dari laci."),
   );
 }
@@ -5705,7 +5898,7 @@ function LaporanTab({
   reportTotalModalServis, reportTotalHPPGabungan, reportLabaKotor,
   reportBebanOperasionalList, reportTotalBebanOperasional, reportLabaUsaha,
   kasStart, kasEnd, loadingKas, kasSaldoAwal, kasSaldoAkhir, kasSalesTotal, kasSalesHPP, kasLabaBersih, kasTotalPemasukan, kasTotalPengeluaran, kasPemasukanList, kasPengeluaranList, kasPriveList, kasTotalPrive, kasNonUsahaMasukList, kasTotalNonUsahaMasuk,
-  reportPribadi, totalPribadiHargaJual, totalPribadiHpp,
+  reportPribadi, totalPribadiHargaJual, totalPribadiHpp, reportSusut = [], totalSusutHpp = 0,
   products, stockInsight, onRefreshInsight,
   totalUtangUsahaAktif, totalSaldoKonsinyasiGlobal, totalPiutangUsahaGlobal,
   piutangList, utangUsahaList, hppHistory, loadingHppHistory,
@@ -5806,6 +5999,7 @@ function LaporanTab({
           totalOmzet, totalPerputaranSaldo, reportTotalNotaServis, reportTotalPemasukanLainUsaha, reportTotalPendapatan,
           totalHPP, reportTotalModalServis, reportTotalHPPGabungan, reportLabaKotor,
           reportBebanOperasionalList, reportTotalBebanOperasional, reportLabaUsaha,
+          totalSusutHpp, reportSusut, totalPribadiHargaJual, totalPribadiHpp, reportTotalPrive,
         }),
       );
     }
@@ -7803,6 +7997,198 @@ function computeTutupBukuAllocations(basisProfit, slots, overrides) {
   });
 }
 
+function tbCleanZero(n) {
+  return n === 0 ? 0 : n;
+}
+
+function tbComputeSaleStoreDelta(tx) {
+  if (!tx || tx._kind === "pribadi") return { cash: 0, digital: 0 };
+  const metode = tx.metodeBayar || "tunai";
+  if (metode === "utang") return { cash: 0, digital: 0 };
+  const total = Math.round(Number(tx.total) || 0);
+  let cash = (!metode || metode === "tunai") ? total : 0;
+  let digital = (!metode || metode === "tunai") ? 0 : total;
+  const payTunai = !metode || metode === "tunai";
+  (tx.items || []).forEach((it) => {
+    const q = Number(it && it.qty) || 0;
+    if (!q) return;
+    if (it._jasaType === "topup") {
+      digital -= Math.round((Number(it.hpp) || 0) * q);
+    } else if (it._jasaType === "tariktunai") {
+      const nom = Math.round((Number(it._nominal) || 0) * q);
+      cash -= nom;
+      digital += nom;
+      if (it._adminKe === "saldo" && payTunai) {
+        const adm = Math.round((Number(it.price) || 0) * q);
+        cash -= adm;
+        digital += adm;
+      }
+    }
+  });
+  return { cash: tbCleanZero(cash), digital: tbCleanZero(digital) };
+}
+
+function tbComputeKasStoreDelta(e) {
+  if (!e || e.noDompet) return { cash: 0, digital: 0 };
+  const j = Math.round(Number(e.jumlah) || 0);
+  if (!j) return { cash: 0, digital: 0 };
+  const s = e.type === "masuk" ? 1 : -1;
+  const sumber = e.sumber || "laci";
+  const lp = sumber === "laci" ? j : Math.min(j, Math.max(0, Math.round(Number(e.jumlahLaci) || 0)));
+  if (sumber === "laci") return { cash: tbCleanZero(s * j), digital: 0 };
+  if (sumber === "saldo") return { cash: tbCleanZero(s * lp), digital: tbCleanZero(s * (j - lp)) };
+  return { cash: tbCleanZero(s * lp), digital: 0 };
+}
+
+function tbComputeDkTxStoreDelta(tx) {
+  if (!tx || tx.fromKasir || tx.linkedKasId) return { cash: 0, digital: 0 };
+  if (tx.kind === "adjust") {
+    if (tx.walletId !== DK_DEFAULT_WALLET_ID) return { cash: 0, digital: 0 };
+    return {
+      cash: tbCleanZero(Math.round(Number(tx.cashDelta) || 0)),
+      digital: tbCleanZero(Math.round(Number(tx.digitalDelta) || 0)),
+    };
+  }
+  if (tx.kind === "transfer") {
+    const amt = Math.max(0, Math.round(Number(tx.amount) || 0));
+    const fee = Math.max(0, Math.round(Number(tx.adminFee) || 0));
+    const fromP = tx.pocket === "digital" ? "digital" : "cash";
+    const toP = tx.toPocket === "digital" ? "digital" : "cash";
+    const toW = tx.toWalletId || tx.walletId;
+    let cash = 0, digital = 0;
+    if (tx.walletId === DK_DEFAULT_WALLET_ID) {
+      if (fromP === "digital") digital -= (amt + fee);
+      else cash -= (amt + fee);
+    }
+    if (toW === DK_DEFAULT_WALLET_ID) {
+      if (toP === "digital") digital += amt;
+      else cash += amt;
+    }
+    return { cash: tbCleanZero(cash), digital: tbCleanZero(digital) };
+  }
+  if (tx.walletId !== DK_DEFAULT_WALLET_ID) return { cash: 0, digital: 0 };
+  const mult = tx.kind === "masuk" ? 1 : -1;
+  let cash = 0, digital = 0;
+  if (tx.pocket === "campur") {
+    cash = mult * Math.max(0, Math.round(Number(tx.cashAmount) || 0));
+    digital = mult * Math.max(0, Math.round(Number(tx.digitalAmount) || 0));
+  } else if (tx.pocket === "digital") {
+    digital = mult * Math.max(0, Math.round(Number(tx.amount) || 0));
+  } else {
+    cash = mult * Math.max(0, Math.round(Number(tx.amount) || 0));
+  }
+  return { cash: tbCleanZero(cash), digital: tbCleanZero(digital) };
+}
+
+function tbComputePostDateStoreDeltas({ dateStr, todayStrVal, txByDate, kasByDate, dkTxList }) {
+  let cash = 0, digital = 0, txCount = 0, kasCount = 0, dkCount = 0;
+  const dateSet = new Set();
+  const isAfter = (d) => Boolean(d && d > dateStr && (!todayStrVal || d <= todayStrVal));
+  Object.entries(txByDate || {}).forEach(([d, list]) => {
+    if (!isAfter(d)) return;
+    (list || []).forEach((t) => {
+      const imp = tbComputeSaleStoreDelta(t);
+      if (imp.cash || imp.digital) {
+        cash += imp.cash; digital += imp.digital; txCount += 1; dateSet.add(d);
+      }
+    });
+  });
+  Object.entries(kasByDate || {}).forEach(([d, list]) => {
+    if (!isAfter(d)) return;
+    (list || []).forEach((k) => {
+      const imp = tbComputeKasStoreDelta(k);
+      if (imp.cash || imp.digital) {
+        cash += imp.cash; digital += imp.digital; kasCount += 1; dateSet.add(d);
+      }
+    });
+  });
+  (dkTxList || []).forEach((tx) => {
+    if (!tx || !isAfter(tx.date)) return;
+    const imp = tbComputeDkTxStoreDelta(tx);
+    if (imp.cash || imp.digital) {
+      cash += imp.cash; digital += imp.digital; dkCount += 1; dateSet.add(tx.date);
+    }
+  });
+  return { cash: tbCleanZero(cash), digital: tbCleanZero(digital), txCount, kasCount, dkCount, dates: Array.from(dateSet).sort() };
+}
+
+function tbComputeTutupBukuDayMovements({ txList, kasEntries, dkTxList, dateStr }) {
+  const rows = [];
+  let cashSalesTotal = 0, cashSalesCount = 0, nonCashSalesTotal = 0, nonCashSalesCount = 0;
+  let jasaCashNet = 0, jasaDigNet = 0, jasaCount = 0;
+  (txList || []).forEach((t) => {
+    if (!t || t._kind === "pribadi") return;
+    const d = t._date || (t.time ? String(t.time).slice(0, 10) : dateStr);
+    if (d !== dateStr) return;
+    const m = t.metodeBayar || "tunai";
+    if (m === "utang") return;
+    const tot = Math.round(Number(t.total) || 0);
+    if (!m || m === "tunai") { cashSalesTotal += tot; cashSalesCount += 1; }
+    else { nonCashSalesTotal += tot; nonCashSalesCount += 1; }
+    const payTunai = !m || m === "tunai";
+    (t.items || []).forEach((it) => {
+      const q = Number(it && it.qty) || 0;
+      if (!q) return;
+      if (it._jasaType === "topup") {
+        jasaDigNet -= Math.round((Number(it.hpp) || 0) * q);
+        jasaCount += 1;
+      } else if (it._jasaType === "tariktunai") {
+        const nom = Math.round((Number(it._nominal) || 0) * q);
+        jasaCashNet -= nom;
+        jasaDigNet += nom;
+        if (it._adminKe === "saldo" && payTunai) {
+          const adm = Math.round((Number(it.price) || 0) * q);
+          jasaCashNet -= adm;
+          jasaDigNet += adm;
+        }
+        jasaCount += 1;
+      }
+    });
+  });
+  if (cashSalesTotal !== 0) {
+    rows.push({ label: `Penjualan Tunai (${cashSalesCount} struk)`, detail: "Masuk ke Laci Tunai", cashDelta: cashSalesTotal, digitalDelta: 0 });
+  }
+  if (nonCashSalesTotal !== 0) {
+    rows.push({ label: `Penjualan QRIS / Transfer (${nonCashSalesCount} struk)`, detail: "Masuk ke Saldo Digital", cashDelta: 0, digitalDelta: nonCashSalesTotal });
+  }
+  if (jasaCashNet !== 0 || jasaDigNet !== 0) {
+    rows.push({ label: `Mutasi Top-Up & Tarik Tunai Kasir (${jasaCount} pos)`, detail: "Perputaran saldo / uang tarik tunai", cashDelta: jasaCashNet, digitalDelta: jasaDigNet });
+  }
+  (kasEntries || []).forEach((e) => {
+    if (!e || e.noDompet) return;
+    const d = e._date || (e.time ? String(e.time).slice(0, 10) : dateStr);
+    if (d !== dateStr) return;
+    const imp = tbComputeKasStoreDelta(e);
+    if (!imp.cash && !imp.digital) return;
+    const sumberLbl = e.sumber === "saldo" ? "Saldo Digital" : e.sumber === "modal" ? "Modal Kulakan (sisa Laci)" : e.sumber === "cadangan" ? "Cadangan (sisa Laci)" : "Laci Tunai";
+    rows.push({
+      label: e.kategori || (e.type === "masuk" ? "Kas Masuk" : "Kas Keluar"),
+      detail: [e.keterangan || e.supplier || "", sumberLbl].filter(Boolean).join(" · "),
+      cashDelta: imp.cash,
+      digitalDelta: imp.digital,
+    });
+  });
+  (dkTxList || []).forEach((tx) => {
+    if (!tx || (tx.date || dateStr) !== dateStr || tx.fromKasir || tx.linkedKasId) return;
+    const imp = tbComputeDkTxStoreDelta(tx);
+    if (!imp.cash && !imp.digital) return;
+    rows.push({
+      label: tx.category || "Transaksi Keuangan",
+      detail: tx.note || (tx.kind === "transfer" ? "Transfer dompet" : "Catat langsung di Keuangan"),
+      cashDelta: imp.cash,
+      digitalDelta: imp.digital,
+    });
+  });
+  let cashIn = 0, cashOut = 0, digitalIn = 0, digitalOut = 0;
+  rows.forEach((r) => {
+    if (r.cashDelta > 0) cashIn += r.cashDelta;
+    else if (r.cashDelta < 0) cashOut += Math.abs(r.cashDelta);
+    if (r.digitalDelta > 0) digitalIn += r.digitalDelta;
+    else if (r.digitalDelta < 0) digitalOut += Math.abs(r.digitalDelta);
+  });
+  return { cashIn, cashOut, netCash: cashIn - cashOut, digitalIn, digitalOut, netDigital: digitalIn - digitalOut, rows };
+}
+
 function computeTutupBukuDiff({ systemCash, systemDigital, realCash, realDigital }) {
   const sCash = Math.round(Number(systemCash) || 0);
   const sDig = Math.round(Number(systemDigital) || 0);
@@ -7930,6 +8316,11 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
   const [dateStr, setDateStr] = useState(todayStr);
   const [rawTx, setRawTx] = useState([]);
   const [rawKas, setRawKas] = useState([]);
+  const [postTxByDate, setPostTxByDate] = useState({});
+  const [postKasByDate, setPostKasByDate] = useState({});
+  const [postDkTx, setPostDkTx] = useState([]);
+  const [includesPostDateMoney, setIncludesPostDateMoney] = useState(false);
+  const [showDayMovements, setShowDayMovements] = useState(false);
   const [loadingDay, setLoadingDay] = useState(true);
   const [config, setConfig] = useState(() => tbNormalizeConfig(null));
   const [logs, setLogs] = useState({});
@@ -7960,19 +8351,13 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
   const [coveringMinus, setCoveringMinus] = useState(false);
 
   const ym = dateStr.slice(0, 7);
+  const todayDateStr = todayStr();
+  const isPastDate = dateStr < todayDateStr;
   const { wallets, curTx, loadingWallets } = useDompetKeuangan(ym, false);
   const storeWallet = useMemo(
     () => (wallets || []).find((w) => w.linkedToStore || w.id === DK_DEFAULT_WALLET_ID) || { id: DK_DEFAULT_WALLET_ID, name: "Kas AW Store", cash: dompetCache.laci || 0, digital: dompetCache.saldo || 0, linkedToStore: true },
     [wallets]
   );
-
-  // Sync default real inputs with current store wallet whenever user hasn't typed custom figures yet
-  useEffect(() => {
-    if (!cashEdited) setRealCashInput(String(Math.round(Number(storeWallet.cash) || 0)));
-  }, [storeWallet.cash, cashEdited]);
-  useEffect(() => {
-    if (!digitalEdited) setRealDigitalInput(String(Math.round(Number(storeWallet.digital) || 0)));
-  }, [storeWallet.digital, digitalEdited]);
 
   // Reset overrides & form audit state when changing date
   useEffect(() => {
@@ -7984,6 +8369,9 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
     setManualTitipanDigital("");
     setShowManualTitipan(false);
     setCoverAmountEdited(false);
+    setIncludesPostDateMoney(false);
+    setCashEdited(false);
+    setDigitalEdited(false);
   }, [dateStr]);
 
   // Watch transaksi:<dateStr> & kas:<dateStr> live
@@ -8010,6 +8398,60 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
     return () => { alive = false; clearTimeout(t); u1(); u2(); };
   }, [dateStr]);
 
+  // When closing a past date (e.g. yesterday closed the next morning), isolate all store movements recorded AFTER dateStr
+  useEffect(() => {
+    if (dateStr >= todayDateStr) {
+      setPostTxByDate({});
+      setPostKasByDate({});
+      setPostDkTx([]);
+      return;
+    }
+    let alive = true;
+    const parseArr = (val) => {
+      if (!val) return [];
+      if (Array.isArray(val)) return val.filter(Boolean);
+      if (typeof val === "string") { try { const p = JSON.parse(val); return Array.isArray(p) ? p.filter(Boolean) : []; } catch (e) { return []; } }
+      if (typeof val === "object") return Object.values(val).filter(Boolean);
+      return [];
+    };
+    const unsubs = [];
+    const datesToLoad = [];
+    let cursor = dkShiftDate(dateStr, 1);
+    let safety = 0;
+    while (cursor <= todayDateStr && safety < 14) {
+      datesToLoad.push(cursor);
+      cursor = dkShiftDate(cursor, 1);
+      safety += 1;
+    }
+    datesToLoad.forEach((d) => {
+      unsubs.push(window.storage.watch(`transaksi:${d}`, (val) => {
+        if (!alive) return;
+        setPostTxByDate((prev) => ({ ...prev, [d]: parseArr(val).map((x) => ({ ...x, _date: d })) }));
+      }));
+      unsubs.push(window.storage.watch(`kas:${d}`, (val) => {
+        if (!alive) return;
+        setPostKasByDate((prev) => ({ ...prev, [d]: parseArr(val).map((x) => ({ ...x, _date: d })) }));
+      }));
+    });
+    const todayYm = todayDateStr.slice(0, 7);
+    if (todayYm !== ym) {
+      const ref = rtdb.ref(`dompet-keuangan/tx/${todayYm}`);
+      const hFn = (snap) => {
+        if (!alive) return;
+        const val = snap.exists() ? snap.val() : {};
+        setPostDkTx(val && typeof val === "object" ? Object.values(val).filter(Boolean) : []);
+      };
+      ref.on("value", hFn);
+      unsubs.push(() => ref.off("value", hFn));
+    } else {
+      setPostDkTx([]);
+    }
+    return () => {
+      alive = false;
+      unsubs.forEach((u) => { try { u(); } catch (e) {} });
+    };
+  }, [dateStr, todayDateStr, ym]);
+
   // Watch tutup-buku/config & tutup-buku/logs
   useEffect(() => {
     let alive = true;
@@ -8022,16 +8464,49 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
     return () => { alive = false; cfgRef.off("value", onCfg); logRef.off("value", onLogs); };
   }, []);
 
+  const postDelta = useMemo(() => {
+    if (!isPastDate) return { cash: 0, digital: 0, txCount: 0, kasCount: 0, dkCount: 0, dates: [] };
+    const allDk = postDkTx.length ? [...(curTx || []), ...postDkTx] : (curTx || []);
+    return tbComputePostDateStoreDeltas({
+      dateStr,
+      todayStrVal: todayDateStr,
+      txByDate: postTxByDate,
+      kasByDate: postKasByDate,
+      dkTxList: allDk,
+    });
+  }, [isPastDate, dateStr, todayDateStr, postTxByDate, postKasByDate, curTx, postDkTx]);
+
+  const expectedCashAtDateEnd = Math.round(Number(storeWallet.cash) || 0) - postDelta.cash;
+  const expectedDigitalAtDateEnd = Math.round(Number(storeWallet.digital) || 0) - postDelta.digital;
+
+  // Sync default real inputs with date-end baseline whenever user hasn't typed custom figures yet
+  useEffect(() => {
+    if (!cashEdited) setRealCashInput(String(expectedCashAtDateEnd));
+  }, [expectedCashAtDateEnd, cashEdited]);
+  useEffect(() => {
+    if (!digitalEdited) setRealDigitalInput(String(expectedDigitalAtDateEnd));
+  }, [expectedDigitalAtDateEnd, digitalEdited]);
+
   const summary = useMemo(
     () => computeTutupBukuSummary({ txList: rawTx, kasEntries: rawKas, dkTxList: curTx, dateStr }),
     [rawTx, rawKas, curTx, dateStr]
   );
 
-  const realCash = realCashInput === "" ? 0 : Math.round(Number(realCashInput) || 0);
-  const realDigital = realDigitalInput === "" ? 0 : Math.round(Number(realDigitalInput) || 0);
+  const dayMovements = useMemo(
+    () => tbComputeTutupBukuDayMovements({ txList: rawTx, kasEntries: rawKas, dkTxList: curTx, dateStr }),
+    [rawTx, rawKas, curTx, dateStr]
+  );
+
+  const realCashRaw = realCashInput === "" ? 0 : Math.round(Number(realCashInput) || 0);
+  const realDigitalRaw = realDigitalInput === "" ? 0 : Math.round(Number(realDigitalInput) || 0);
+  const realCash = (isPastDate && includesPostDateMoney) ? (realCashRaw - postDelta.cash) : realCashRaw;
+  const realDigital = (isPastDate && includesPostDateMoney) ? (realDigitalRaw - postDelta.digital) : realDigitalRaw;
+  const syncTargetLiveCash = realCash + postDelta.cash;
+  const syncTargetLiveDigital = realDigital + postDelta.digital;
+
   const diffInfo = useMemo(
-    () => computeTutupBukuDiff({ systemCash: storeWallet.cash, systemDigital: storeWallet.digital, realCash, realDigital }),
-    [storeWallet.cash, storeWallet.digital, realCash, realDigital]
+    () => computeTutupBukuDiff({ systemCash: expectedCashAtDateEnd, systemDigital: expectedDigitalAtDateEnd, realCash, realDigital }),
+    [expectedCashAtDateEnd, expectedDigitalAtDateEnd, realCash, realDigital]
   );
   const { diffCash, diffDigital, diffTotal, swappedPocket, systemTotal, realTotal } = diffInfo;
 
@@ -8238,17 +8713,18 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
     setSubmitting(true);
     try {
       // 1. Sinkronkan uang nyata Kas AW Store jika berbeda dengan sistem
-      const beforeLaci = Math.round(Number(storeWallet.cash) || 0);
-      const beforeSaldo = Math.round(Number(storeWallet.digital) || 0);
+      //    (saat tutup buku tanggal kemarin, selisih pagi hari ini tetap dipertahankan di saldo live)
+      const beforeLiveLaci = Math.round(Number(storeWallet.cash) || 0);
+      const beforeLiveSaldo = Math.round(Number(storeWallet.digital) || 0);
       const cleanAlasan = String(alasanSelisih || "").trim();
-      if (realCash !== beforeLaci || realDigital !== beforeSaldo) {
-        await dkAdjustWalletBalance(storeWallet, realCash, realDigital, true, cleanAlasan);
+      if (syncTargetLiveCash !== beforeLiveLaci || syncTargetLiveDigital !== beforeLiveSaldo) {
+        await dkAdjustWalletBalance(storeWallet, syncTargetLiveCash, syncTargetLiveDigital, true, cleanAlasan, dateStr);
       }
 
       // 2. Eksekusi transfer profit ke masing-masing dompet tujuan
       const nonStoreWallets = (wallets || []).filter((w) => !w.linkedToStore);
       const latestWallets = [
-        { ...storeWallet, cash: realCash, digital: realDigital },
+        { ...storeWallet, cash: syncTargetLiveCash, digital: syncTargetLiveDigital },
         ...nonStoreWallets,
       ];
       const execRows = [];
@@ -8285,15 +8761,17 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
         id: dateStr,
         date: dateStr,
         closedAt: new Date().toISOString(),
-        beforeLaci,
-        beforeSaldo,
-        beforeTotal: beforeLaci + beforeSaldo,
+        beforeLaci: expectedCashAtDateEnd,
+        beforeSaldo: expectedDigitalAtDateEnd,
+        beforeTotal: expectedCashAtDateEnd + expectedDigitalAtDateEnd,
         realCash,
         realDigital,
         realTotal: realCash + realDigital,
         diffCash,
         diffDigital,
         diffTotal,
+        postDateCashExcluded: postDelta.cash,
+        postDateDigitalExcluded: postDelta.digital,
         alasanSelisih: cleanAlasan,
         titipanTotal: titipan.totalTitipanDiKasToko,
         titipanKonsinyasi: titipan.konsinyasiTotal,
@@ -8370,7 +8848,7 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
           "Hitung omzet, modal barang & profit otomatis, sinkronkan laci & saldo digital, lalu bagi ke dompet dalam 1 klik."),
       ),
       h("div", { style: { display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" } },
-        h("button", { type: "button", onClick: () => setDateStr((d) => shiftDate(d, -1)), title: "Hari sebelumnya", style: { minHeight: 38, padding: "0 10px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: "#fff", cursor: "pointer", fontWeight: 700 } }, "◀"),
+        h("button", { type: "button", onClick: () => setDateStr((d) => dkShiftDate(d, -1)), title: "Hari sebelumnya", style: { minHeight: 38, padding: "0 10px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: "#fff", cursor: "pointer", fontWeight: 700 } }, "◀"),
         h("input", {
           type: "date", value: dateStr, "aria-label": "Tanggal Tutup Buku",
           onChange: (e) => { if (e.target.value) setDateStr(e.target.value); },
@@ -8401,6 +8879,27 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
             }, "Samakan Sistem") : null,
           ),
 
+          (isPastDate && (postDelta.cash !== 0 || postDelta.digital !== 0 || postDelta.txCount > 0 || postDelta.kasCount > 0 || postDelta.dkCount > 0)) ? h("div", {
+            "data-testid": "tb-past-isolation-banner",
+            className: "tb-num",
+            style: { background: "#EFF6FF", border: "1px solid #93C5FD", borderRadius: 10, padding: "10px 12px", marginBottom: 12, fontSize: 12, color: "#1E3A8A" },
+          },
+            h("div", { style: { fontWeight: 800, marginBottom: 3 } },
+              `Tutup Buku Susulan (${formatTanggalPanjang(dateStr)})`),
+            h("div", { style: { lineHeight: 1.45 } },
+              `Transaksi setelah ${formatTanggalPanjang(dateStr)} (Tunai ${postDelta.cash >= 0 ? "+" : ""}${rupiah(postDelta.cash)}, Digital ${postDelta.digital >= 0 ? "+" : ""}${rupiah(postDelta.digital)}) otomatis dipisahkan dari selisih dan tetap utuh sesudah tutup buku.`),
+            h("label", { style: { display: "flex", alignItems: "flex-start", gap: 7, marginTop: 7, cursor: "pointer", fontWeight: 700, color: "#1D4ED8" } },
+              h("input", {
+                type: "checkbox",
+                "data-testid": "tb-includes-postdate",
+                checked: includesPostDateMoney,
+                onChange: (e) => setIncludesPostDateMoney(e.target.checked),
+                style: { marginTop: 2, accentColor: "#1D4ED8" },
+              }),
+              `Uang transaksi pagi ini sudah ikut berada di hitungan nyata saya (${rupiah(realCashRaw)} / ${rupiah(realDigitalRaw)})`
+            ),
+          ) : null,
+
           // Row: Uang Tunai di Laci
           h("div", { style: { background: "#F8FAFC", border: `1px solid ${COLORS.border}`, borderRadius: 10, padding: 12, marginBottom: 10 } },
             h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6, gap: 8 } },
@@ -8408,7 +8907,7 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
               diffBadge(diffCash),
             ),
             h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" } },
-              h("div", { style: { fontSize: 12, color: COLORS.sub }, className: "tb-num" }, `Tercatat di sistem: `, h("b", { style: { color: COLORS.ink } }, rupiah(storeWallet.cash))),
+              h("div", { style: { fontSize: 12, color: COLORS.sub }, className: "tb-num" }, isPastDate && postDelta.cash !== 0 ? `Sistem akhir ${dateStr.slice(8)}/${dateStr.slice(5, 7)}: ` : `Tercatat di sistem: `, h("b", { style: { color: COLORS.ink } }, rupiah(expectedCashAtDateEnd))),
               h("div", { style: { flex: "1 1 180px", maxWidth: 260, minWidth: 0 } },
                 h(CalcMoneyInput, {
                   prefixLabel: "Nyata:",
@@ -8433,7 +8932,7 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
               diffBadge(diffDigital),
             ),
             h("div", { style: { display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" } },
-              h("div", { style: { fontSize: 12, color: COLORS.sub }, className: "tb-num" }, `Tercatat di sistem: `, h("b", { style: { color: COLORS.ink } }, rupiah(storeWallet.digital))),
+              h("div", { style: { fontSize: 12, color: COLORS.sub }, className: "tb-num" }, isPastDate && postDelta.digital !== 0 ? `Sistem akhir ${dateStr.slice(8)}/${dateStr.slice(5, 7)}: ` : `Tercatat di sistem: `, h("b", { style: { color: COLORS.ink } }, rupiah(expectedDigitalAtDateEnd))),
               h("div", { style: { flex: "1 1 180px", maxWidth: 260, minWidth: 0 } },
                 h(CalcMoneyInput, {
                   prefixLabel: "Nyata:",
@@ -8486,7 +8985,60 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
                     : (swappedPocket ? "Total Pas (Beda Kantong) · Rp 0" : "Pas Rp 0 ✓"))),
               ),
               swappedPocket ? h("div", { style: { fontSize: 11, color: "#92400E", marginTop: 4 } },
-                "Tunai & digital selisih berlawanan tapi total pas — kemungkinan ada transaksi yang salah pilih metode Tunai/QRIS.") : null,
+                "Tunai & digital selisih berlawanan tapi total pas — periksa apakah ada belanja AI/Shopee pakai saldo atau QRIS yang salah tercatat Tunai.") : null,
+            ),
+
+            // Rincian Pergerakan Laci & Saldo Hari Ini (Audit Trail)
+            h("div", {
+              "data-testid": "tb-day-movements",
+              className: "tb-num",
+              style: { border: `1px solid ${COLORS.border}`, borderRadius: 10, background: "#F8FAFC", overflow: "hidden" },
+            },
+              h("button", {
+                type: "button",
+                "data-testid": "tb-toggle-movements",
+                "aria-expanded": showDayMovements,
+                onClick: () => setShowDayMovements((v) => !v),
+                style: {
+                  width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8,
+                  padding: "9px 11px", background: "transparent", border: "none", cursor: "pointer", textAlign: "left",
+                },
+              },
+                h("div", null,
+                  h("div", { style: { fontSize: 12.5, fontWeight: 700, color: COLORS.ink } }, `Rincian Pergerakan Laci & Saldo (${dayMovements.rows.length} pos)`),
+                  h("div", { style: { fontSize: 11, color: COLORS.sub } }, `Bersih Tunai ${dayMovements.netCash >= 0 ? "+" : ""}${rupiah(dayMovements.netCash)} · Saldo ${dayMovements.netDigital >= 0 ? "+" : ""}${rupiah(dayMovements.netDigital)}`),
+                ),
+                h("span", { style: { fontSize: 11.5, fontWeight: 700, color: COLORS.teal, whiteSpace: "nowrap" } }, showDayMovements ? "Tutup ▲" : "Cek Rincian ▼"),
+              ),
+              showDayMovements ? h("div", { style: { padding: "0 11px 10px", borderTop: `1px dashed ${COLORS.border}` } },
+                dayMovements.rows.length === 0
+                  ? h("div", { style: { paddingTop: 8, fontSize: 12, color: COLORS.sub } }, "Belum ada transaksi penjualan, kas, atau mutasi dompet pada tanggal ini.")
+                  : h("div", { style: { display: "flex", flexDirection: "column", gap: 6, marginTop: 8 } },
+                      dayMovements.rows.map((mv, idx) => h("div", {
+                        key: idx,
+                        style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8, fontSize: 11.5, background: "#fff", border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "6px 8px" },
+                      },
+                        h("div", { style: { minWidth: 0, flex: 1 } },
+                          h("div", { style: { fontWeight: 700, color: COLORS.ink } }, mv.label),
+                          mv.detail ? h("div", { style: { fontSize: 10.5, color: COLORS.sub, overflowWrap: "anywhere" } }, mv.detail) : null,
+                        ),
+                        h("div", { style: { textAlign: "right", flexShrink: 0, fontWeight: 700 } },
+                          mv.cashDelta !== 0 ? h("div", { style: { color: mv.cashDelta > 0 ? "#15803D" : "#B91C1C" } }, `Tunai ${mv.cashDelta > 0 ? "+" : ""}${rupiah(mv.cashDelta)}`) : null,
+                          mv.digitalDelta !== 0 ? h("div", { style: { color: mv.digitalDelta > 0 ? "#1D4ED8" : "#B91C1C" } }, `Saldo ${mv.digitalDelta > 0 ? "+" : ""}${rupiah(mv.digitalDelta)}`) : null,
+                        ),
+                      )),
+                      h("div", { style: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, paddingTop: 4, fontSize: 11 } },
+                        h("div", { style: { background: "#EEF6F4", borderRadius: 7, padding: "5px 8px", color: COLORS.tealDark } },
+                          h("div", { style: { fontWeight: 700 } }, "Masuk / Keluar Tunai"),
+                          h("div", null, `+${rupiah(dayMovements.cashIn)} / -${rupiah(dayMovements.cashOut)}`),
+                        ),
+                        h("div", { style: { background: "#EFF6FF", borderRadius: 7, padding: "5px 8px", color: "#1E40AF" } },
+                          h("div", { style: { fontWeight: 700 } }, "Masuk / Keluar Saldo"),
+                          h("div", null, `+${rupiah(dayMovements.digitalIn)} / -${rupiah(dayMovements.digitalOut)}`),
+                        ),
+                      ),
+                    ),
+              ) : null,
             ),
 
             // Pemisahan Uang Titipan (agar uang konsinyasi / titipan di laci atau saldo tidak tercampur dengan uang bersih toko)
@@ -8829,6 +9381,8 @@ function TutupBukuTab({ askConfirm, onNotify, onSwitchTab, suppliers }) {
               `Peringatan: sisa kas toko (${rupiah(postBal.afterTotal)}) lebih kecil dari Uang Titipan (${rupiah(titipan.totalTitipanDiKasToko)}) — uang titipan berisiko ikut terbagi!`) : null,
             (!postBal.warnNegativeCash && !postBal.warnNegativeDigital && !postBal.warnBelowTitipan && postBal.warnBelowHpp) ? h("div", { style: { fontSize: 11.5, color: "#92400E", marginTop: 6 } },
               `Info: sisa modal toko bersih (${rupiah(postBal.afterTotal - titipan.totalTitipanDiKasToko)}) di bawah Modal HPP hari ini (${rupiah(summary.hppBarang)}) — kemungkinan uang modal dipakai kulakan / stok bertambah.`) : null,
+            postBal.totalAllocated > 0 ? h("div", { style: { fontSize: 11, color: "#166534", marginTop: 7, paddingTop: 7, borderTop: "1px dashed #BBF7D0", lineHeight: 1.45 } },
+              `Catatan penting: nominal ${rupiah(postBal.totalAllocated)} di atas langsung mengurangi catatan Laci/Saldo toko. Pisahkan uang fisiknya ke tempat/rekening dompet profit — atau ubah jadi Rp 0 jika uangnya masih dibiarkan tercampur di laci toko.`) : null,
           ),
 
           // Peringatan & wajib isi alasan saat Kas Nyata kurang
@@ -14440,6 +14994,7 @@ function KasirAWStore() {
   const [loadingReport, setLoadingReport] = useState(false);
   const [reportKasEntries, setReportKasEntries] = useState([]);
   const [reportPribadi, setReportPribadi] = useState([]);
+  const [reportSusut, setReportSusut] = useState([]);
 
   const [kasStart, setKasStart] = useState(todayStr());
   const [kasEnd, setKasEnd] = useState(todayStr());
@@ -14855,31 +15410,49 @@ function KasirAWStore() {
       const res = await window.storage.get(key).catch(() => null);
       const existing = res ? JSON.parse(res.value) : [];
       const lama = existing.find((e) => e.id === kasEntryId);
-      await window.storage.set(key, JSON.stringify(existing.map((e) => (e.id === kasEntryId ? { ...e, ...patch } : e))));
-      if (lama && lama.sumber && !lama.noDompet && patch && patch.jumlah !== undefined) {
-        const dj = (Number(patch.jumlah) || 0) - (Number(lama.jumlah) || 0);
-        if (dj) await updateDompet({ [lama.sumber]: (lama.type === "masuk" ? 1 : -1) * dj });
+      if (!lama) return;
+      const updated = { ...lama, ...patch };
+      if ((updated.sumber === "modal" || updated.sumber === "cadangan") && Number(lama.jumlahLaci) > 0 && updated.jumlah !== undefined) {
+        const jBaru = Math.max(0, Math.round(Number(updated.jumlah) || 0));
+        updated.jumlahLaci = Math.min(jBaru, Math.round(Number(lama.jumlahLaci) || 0));
       }
+      await window.storage.set(key, JSON.stringify(existing.map((e) => (e.id === kasEntryId ? updated : e))));
+      if (lama.sumber && !lama.noDompet) {
+        const rev = negasi(dampakKas(lama));
+        const nxt = dampakKas(updated);
+        const net = {};
+        DOMPET_KUNCI.forEach((k) => { const d = (rev[k] || 0) + (nxt[k] || 0); if (d) net[k] = d; });
+        if (Object.keys(net).length) await updateDompet(net);
+        await dkMirrorStoreKasTx(updated, dateStr);
+      }
+      try { window.dispatchEvent(new Event("cfo-kas-rev")); } catch (e) {}
       loadKas();
     } catch (e) {}
   };
 
-  // Hapus 1 catatan kas yang sudah ada by id — dipakai saat Modal Servis dihapus, supaya
-  // pengeluaran yang sudah tidak berlaku ikut hilang dari Kas & Laporan.
-  const deleteKasEntryById = async (dateStr, kasEntryId) => {
-    if (!dateStr || !kasEntryId) return;
+  // Hapus 1 catatan kas yang sudah ada by id — dipakai saat Modal Servis atau Keuangan dihapus.
+  const deleteKasEntryById = async (dateStr, kasEntryId, opts) => {
+    if (!dateStr || !kasEntryId) return { deleted: false, reversedDompet: false };
     try {
+      const skipDompet = !!(opts && opts.skipDompet);
       const key = `kas:${dateStr}`;
       const res = await window.storage.get(key).catch(() => null);
       const existing = res ? JSON.parse(res.value) : [];
       const gone = existing.find((e) => e.id === kasEntryId);
       await window.storage.set(key, JSON.stringify(existing.filter((e) => e.id !== kasEntryId)));
-      if (gone && gone.sumber && !gone.noDompet) await updateDompet(negasi(dampakKas(gone)));
+      let reversedDompet = false;
+      if (gone && gone.sumber && !gone.noDompet && !skipDompet) {
+        await updateDompet(negasi(dampakKas(gone)));
+        reversedDompet = true;
+      }
       if (gone) await dkRemoveMirroredKasTx({ ...gone, _date: dateStr });
       else await dkRemoveMirroredKasTx({ id: kasEntryId, _date: dateStr });
       try { window.dispatchEvent(new Event("cfo-kas-rev")); } catch (e) {}
       loadKas();
-    } catch (e) {}
+      return { deleted: !!gone, reversedDompet };
+    } catch (e) {
+      return { deleted: false, reversedDompet: false };
+    }
   };
 
   // Ubah 1 baris Modal Servis yang sudah tercatat (jumlah dan/atau catatan) — kas entry yang
@@ -15400,6 +15973,9 @@ function KasirAWStore() {
     const pribadi = await fetchPribadiForRange(reportStart, reportEnd);
     pribadi.sort((a, b) => new Date(b.time) - new Date(a.time));
     setReportPribadi(pribadi);
+    const susut = await fetchSusutForRange(reportStart, reportEnd);
+    susut.sort((a, b) => new Date(b.time) - new Date(a.time));
+    setReportSusut(susut);
     setLoadingReport(false);
   }, [reportStart, reportEnd]);
 
@@ -15832,39 +16408,77 @@ function KasirAWStore() {
     try { await window.storage.set("meta-backup", JSON.stringify({ last: lastExportAt, intervalDays: days })); } catch (e) {}
   };
 
-  const doFullExport = async () => {
+  const doFullExport = async (includeRouterKeys = false) => {
     setExporting(true);
     try {
-      const listRes = await window.storage.list("transaksi:").catch(() => ({ keys: [] }));
-      const txAll = {};
-      for (const k of (listRes ? listRes.keys : [])) { try { const r = await window.storage.get(k); txAll[k] = r ? JSON.parse(r.value) : []; } catch (e) {} }
-      const kasListRes = await window.storage.list("kas:").catch(() => ({ keys: [] }));
-      const kasAll = {};
-      for (const k of (kasListRes ? kasListRes.keys : [])) { try { const r = await window.storage.get(k); kasAll[k] = r ? JSON.parse(r.value) : []; } catch (e) {} }
-      const pribadiListRes = await window.storage.list("pribadi:").catch(() => ({ keys: [] }));
-      const pribadiAll = {};
-      for (const k of (pribadiListRes ? pribadiListRes.keys : [])) { try { const r = await window.storage.get(k); pribadiAll[k] = r ? JSON.parse(r.value) : []; } catch (e) {} }
-      // --- Bagian baru (sebelumnya ketinggalan di cadangan lama): riwayat HPP dan riwayat stok
-      // opname — semuanya data per-tanggal/per-id, sama pola pengambilannya seperti di atas.
-      const hppListRes = await window.storage.list("riwayat-hpp:").catch(() => ({ keys: [] }));
-      const hppAll = {};
-      for (const k of (hppListRes ? hppListRes.keys : [])) { try { const r = await window.storage.get(k); hppAll[k] = r ? JSON.parse(r.value) : []; } catch (e) {} }
-      const opnameListRes = await window.storage.list("opname:").catch(() => ({ keys: [] }));
-      const opnameAll = {};
-      for (const k of (opnameListRes ? opnameListRes.keys : [])) { try { const r = await window.storage.get(k); opnameAll[k] = r ? JSON.parse(r.value) : null; } catch (e) {} }
-      let dompetKeuanganVal = null;
-      try { const dkSnap = await rtdb.ref("dompet-keuangan").once("value"); if (dkSnap.exists()) dompetKeuanganVal = dkSnap.val(); } catch (e) {}
-      let dompetTokoVal = null;
-      try { const dtSnap = await rtdb.ref("dompet-toko").once("value"); if (dtSnap.exists()) dompetTokoVal = dtSnap.val(); } catch (e) {}
-      let catatanSistemVal = null;
-      try { const csSnap = await rtdb.ref("catatan-sistem").once("value"); if (csSnap.exists()) catatanSistemVal = csSnap.val(); } catch (e) {}
+      const readPrefixMap = async (prefix, fallbackVal = []) => {
+        const listRes = await window.storage.list(prefix).catch(() => ({ keys: [] }));
+        const out = {};
+        const keys = listRes && Array.isArray(listRes.keys) ? listRes.keys : [];
+        await Promise.all(keys.map(async (k) => {
+          try { const r = await window.storage.get(k); out[k] = r ? JSON.parse(r.value) : fallbackVal; } catch (e) {}
+        }));
+        return out;
+      };
+      const [
+        txAll, kasAll, pribadiAll, hppAll, opnameAll,
+        susutAll, konsinyasiTerjualAll, konsinyasiReturAll,
+      ] = await Promise.all([
+        readPrefixMap("transaksi:", []),
+        readPrefixMap("kas:", []),
+        readPrefixMap("pribadi:", []),
+        readPrefixMap("riwayat-hpp:", []),
+        readPrefixMap("opname:", null),
+        readPrefixMap("susut-stok:", []),
+        readPrefixMap("konsinyasi-terjual:", []),
+        readPrefixMap("konsinyasi-retur:", []),
+      ]);
+      const safeRtdbOnce = async (path) => {
+        try {
+          const snap = await Promise.race([
+            rtdb.ref(path).once("value"),
+            new Promise((_, reject) => setTimeout(() => reject(new Error("rtdb timeout")), 1800)),
+          ]);
+          return snap && snap.exists() ? snap.val() : null;
+        } catch (e) { return null; }
+      };
+      const [dompetKeuanganVal, dompetTokoVal, catatanSistemVal] = await Promise.all([
+        safeRtdbOnce("dompet-keuangan"),
+        safeRtdbOnce("dompet-toko"),
+        safeRtdbOnce("catatan-sistem"),
+      ]);
       const readJsonKey = async (k) => { try { const r = await window.storage.get(k); return r ? JSON.parse(r.value) : null; } catch (e) { return null; } };
-      const [pengaturanTokoVal, karyawanListVal, manajerGajiVal, pengaturanCetakVal] = await Promise.all([
+      const [
+        pengaturanTokoVal, karyawanListVal, manajerGajiVal, pengaturanCetakVal,
+        managerDebtsVal, aiAliasesVal, aiLogVal,
+      ] = await Promise.all([
         readJsonKey("pengaturan-toko"),
         readJsonKey("karyawan-list"),
         readJsonKey("manajer-gaji"),
         readJsonKey("pengaturan-cetak"),
+        readJsonKey("aw-manager-debts"),
+        readJsonKey("ai-assistant-aliases"),
+        readJsonKey("ai-assistant-log"),
       ]);
+      const readLocalJson = (k, fallback = null) => {
+        try { const raw = window.localStorage.getItem(k); return raw ? JSON.parse(raw) : fallback; } catch (e) { return fallback; }
+      };
+      const rawRouterProviders = readLocalJson("awstore:ai-router-providers", null);
+      const safeRouterProviders = Array.isArray(rawRouterProviders)
+        ? rawRouterProviders.map((p) => {
+            if (!p || typeof p !== "object") return p;
+            if (includeRouterKeys === true) return p;
+            const { apiKey, ...rest } = p;
+            return { ...rest, apiKey: "" };
+          })
+        : null;
+      const aiPrefs = {
+        managerChat: readLocalJson("aw-manager-chat", []),
+        voiceMode: readLocalJson("awstore:ai-voice-mode", null),
+        ttsMode: readLocalJson("awstore:ai-tts-mode", null),
+        routerStrategy: readLocalJson("awstore:ai-router-strategy", null),
+        routerProviders: safeRouterProviders,
+      };
       const backup = {
         exportedAt: new Date().toISOString(),
         // produk & fotos diambil langsung dari state yang lagi jalan (bukan fetch ulang), karena
@@ -15884,7 +16498,13 @@ function KasirAWStore() {
         shiftAktif: shiftActive,
         riwayatHpp: hppAll,
         opname: opnameAll,
+        susutStok: susutAll,
+        konsinyasi: { terjual: konsinyasiTerjualAll, retur: konsinyasiReturAll },
         utangUsaha: utangUsahaList,
+        managerDebts: Array.isArray(managerDebtsVal) ? managerDebtsVal : [],
+        aiAliases: aiAliasesVal && typeof aiAliasesVal === "object" ? aiAliasesVal : {},
+        aiLog: Array.isArray(aiLogVal) ? aiLogVal : [],
+        aiPrefs,
         dompetKeuangan: dompetKeuanganVal,
         dompetToko: dompetTokoVal,
         catatanSistem: catatanSistemVal,
@@ -15896,7 +16516,8 @@ function KasirAWStore() {
       downloadJSON(backup, `backup-aw-store-${todayStr()}.json`);
       await window.storage.set("meta-backup", JSON.stringify({ last: new Date().toISOString(), intervalDays: backupIntervalDays }));
       setLastExportAt(new Date().toISOString());
-      setBackupMsg(`Cadangan LENGKAP berhasil diunduh (${Object.keys(photos).length} foto, ${servisList.length} servis, dompet, catatan & pengaturan ikut tersimpan).`);
+      const aliasCount = aiAliasesVal && typeof aiAliasesVal === "object" ? Object.keys(aiAliasesVal).length : 0;
+      setBackupMsg(`Cadangan LENGKAP berhasil diunduh (${Object.keys(photos).length} foto, ${servisList.length} servis, ${aliasCount} alias AI, dompet & pengaturan ikut tersimpan).`);
     } catch (e) { setBackupMsg("Gagal membuat cadangan."); }
     finally { setExporting(false); setTimeout(() => setBackupMsg(""), 5000); }
   };
@@ -15906,7 +16527,7 @@ function KasirAWStore() {
     try {
       const text = await file.text();
       const backup = JSON.parse(text);
-      const ok = await askConfirm("Ini akan MENIMPA SEMUA data yang ada sekarang (produk, transaksi, kas, dompet, catatan, pengaturan, servis, supplier, pelanggan, dst) dengan isi file cadangan. Lanjutkan?");
+      const ok = await askConfirm("Ini akan MENIMPA SEMUA data yang ada sekarang (produk, transaksi, kas, dompet, catatan, data AI, pengaturan, servis, supplier, pelanggan, dst) dengan isi file cadangan. Lanjutkan?");
       if (!ok) { setRestoring(false); return; }
       const produkRaw = backup.produk || [];
       const fotoMap = { ...(backup.fotos || {}) };
@@ -15933,7 +16554,42 @@ function KasirAWStore() {
       if (backup.shiftAktif) { await window.storage.set("shift-aktif", JSON.stringify(backup.shiftAktif)); setShiftActive(backup.shiftAktif); }
       if (backup.riwayatHpp) { for (const [key, val] of Object.entries(backup.riwayatHpp)) { await window.storage.set(key, JSON.stringify(val)); } }
       if (backup.opname) { for (const [key, val] of Object.entries(backup.opname)) { if (val) await window.storage.set(key, JSON.stringify(val)); } }
+      if (backup.susutStok) { for (const [key, val] of Object.entries(backup.susutStok)) { await window.storage.set(key, JSON.stringify(val)); } }
+      if (backup.konsinyasi && typeof backup.konsinyasi === "object") {
+        for (const [key, val] of Object.entries(backup.konsinyasi.terjual || {})) { await window.storage.set(key, JSON.stringify(val)); }
+        for (const [key, val] of Object.entries(backup.konsinyasi.retur || {})) { await window.storage.set(key, JSON.stringify(val)); }
+      }
       if (backup.utangUsaha) await saveUtangUsaha(backup.utangUsaha);
+      if (Array.isArray(backup.managerDebts)) { await window.storage.set("aw-manager-debts", JSON.stringify(backup.managerDebts)); }
+      if (backup.aiAliases && typeof backup.aiAliases === "object") { await window.storage.set("ai-assistant-aliases", JSON.stringify(backup.aiAliases)); }
+      if (Array.isArray(backup.aiLog)) { await window.storage.set("ai-assistant-log", JSON.stringify(backup.aiLog)); }
+      if (backup.aiPrefs && typeof backup.aiPrefs === "object") {
+        const writeLocalJson = (k, val) => { try { window.localStorage.setItem(k, JSON.stringify(val)); } catch (e) {} };
+        if (Array.isArray(backup.aiPrefs.managerChat)) writeLocalJson("aw-manager-chat", backup.aiPrefs.managerChat);
+        if (backup.aiPrefs.voiceMode) writeLocalJson("awstore:ai-voice-mode", backup.aiPrefs.voiceMode);
+        if (backup.aiPrefs.ttsMode) writeLocalJson("awstore:ai-tts-mode", backup.aiPrefs.ttsMode);
+        if (backup.aiPrefs.routerStrategy) writeLocalJson("awstore:ai-router-strategy", backup.aiPrefs.routerStrategy);
+        if (Array.isArray(backup.aiPrefs.routerProviders)) {
+          let mergedProviders = backup.aiPrefs.routerProviders;
+          try {
+            const curRaw = window.localStorage.getItem("awstore:ai-router-providers");
+            const curList = curRaw ? JSON.parse(curRaw) : [];
+            if (Array.isArray(curList) && curList.length) {
+              mergedProviders = backup.aiPrefs.routerProviders.map((rp) => {
+                if (!rp || rp.apiKey) return rp;
+                const match = curList.find((cp) => cp && ((cp.id && cp.id === rp.id) || (cp.baseUrl === rp.baseUrl && cp.model === rp.model)));
+                return match && match.apiKey ? { ...rp, apiKey: match.apiKey } : rp;
+              });
+            }
+          } catch (e) {}
+          writeLocalJson("awstore:ai-router-providers", mergedProviders);
+        }
+        try { window.dispatchEvent(new CustomEvent("aw-router-updated")); } catch (e) {}
+      }
+      try {
+        window.__AW_MGR_CACHE__ = null;
+        window.localStorage.removeItem("awstore:manager-snap-cache");
+      } catch (e) {}
       if (backup.dompetKeuangan) { try { await rtdb.ref("dompet-keuangan").set(backup.dompetKeuangan); } catch (e) {} }
       if (backup.dompetToko) { try { await rtdb.ref("dompet-toko").set(backup.dompetToko); } catch (e) {} }
       if (backup.catatanSistem) { try { await rtdb.ref("catatan-sistem").set(backup.catatanSistem); } catch (e) {} }
@@ -15956,7 +16612,7 @@ function KasirAWStore() {
         await window.storage.set("pengaturan-cetak", JSON.stringify(backup.pengaturanCetak));
         if (typeof backup.pengaturanCetak.autoPrint === "boolean") setAutoPrintEnabled(backup.pengaturanCetak.autoPrint);
       }
-      setBackupMsg(`Data berhasil dipulihkan dari cadangan (${Object.keys(fotoMap).length} foto, dompet, catatan & pengaturan ikut dipulihkan).`);
+      setBackupMsg(`Data berhasil dipulihkan dari cadangan (${Object.keys(fotoMap).length} foto, data AI, dompet, catatan & pengaturan ikut dipulihkan).`);
     } catch (e) { setBackupMsg("Gagal membaca file cadangan. Pastikan file JSON hasil ekspor dari sini."); }
     finally { setRestoring(false); setTimeout(() => setBackupMsg(""), 4000); }
   };
@@ -17315,6 +17971,7 @@ function KasirAWStore() {
   const reportOmzetTermasukPiutang = totalOmzet + reportPiutangSisaBelumLunas;
   const totalPribadiHargaJual = reportPribadi.reduce((s, e) => s + (e.totalHargaJual || 0), 0);
   const totalPribadiHpp = reportPribadi.reduce((s, e) => s + (e.totalHpp || 0), 0);
+  const totalSusutHpp = (reportSusut || []).reduce((s, e) => s + (Number(e.hppLoss) || 0), 0);
   const chartData = dateRangeList(reportStart, reportEnd).map((d) => {
     const txOfDay = reportTx.filter((t) => t._date === d);
     const s = computeSalesAndJasaSummary(txOfDay, []);
@@ -18247,7 +18904,7 @@ function KasirAWStore() {
         reportTotalModalServis, reportTotalHPPGabungan, reportLabaKotor,
         reportBebanOperasionalList, reportTotalBebanOperasional, reportLabaUsaha,
         kasStart, kasEnd, loadingKas: loadingKas || loadingKasSaldo, kasSaldoAwal, kasSaldoAkhir, kasSalesTotal, kasSalesHPP, kasLabaBersih, kasTotalPemasukan, kasTotalPengeluaran, kasPemasukanList, kasPengeluaranList, kasPriveList, kasTotalPrive, kasNonUsahaMasukList, kasTotalNonUsahaMasuk,
-        reportPribadi, totalPribadiHargaJual, totalPribadiHpp,
+        reportPribadi, totalPribadiHargaJual, totalPribadiHpp, reportSusut, totalSusutHpp,
         products, stockInsight, onRefreshInsight: loadStockInsight,
         piutangList, utangUsahaList,
         totalUtangUsahaAktif, totalSaldoKonsinyasiGlobal, totalPiutangUsahaGlobal,
@@ -19084,13 +19741,18 @@ function KasirAWStore() {
             return { kind: "pribadi", dateStr, entryId: entry.id, deltas: mappedItems.map((i) => ({ id: i.id, delta: i.qty })) };
           }
           if (cmd.type === "add_wallet_tx") {
+            const normPocket = (v, fb) => (v === "saldo" || v === "digital") ? "digital" : ((v === "tunai" || v === "cash") ? "cash" : fb);
+            const srcPocket = normPocket(cmd.pocket, "cash");
+            const dstPocket = normPocket(cmd.toPocket, srcPocket);
             const saved = await dkSaveTx({
               kind: cmd.kind,
               walletId: cmd.wallet.id,
               toWalletId: cmd.toWallet ? cmd.toWallet.id : null,
-              pocket: cmd.pocket === "saldo" ? "digital" : "tunai",
-              toPocket: cmd.pocket === "saldo" ? "digital" : "tunai",
+              pocket: srcPocket,
+              toPocket: cmd.kind === "transfer" ? dstPocket : null,
               amount: cmd.amount,
+              cashAmount: srcPocket === "cash" ? cmd.amount : 0,
+              digitalAmount: srcPocket === "digital" ? cmd.amount : 0,
               category: cmd.category,
               note: cmd.note,
               syncToKas: cmd.wallet.id === DK_DEFAULT_WALLET_ID && (cmd.kind === "masuk" || cmd.kind === "keluar"),
@@ -19180,7 +19842,8 @@ function KasirAWStore() {
             }
             let kasRes = null;
             if (totalSpent > 0) {
-              kasRes = await addKasEntry({ type: "keluar", kategori: "Belanja Produk (Stok)", keterangan: `Belanja nota AI${cmd.supplierName ? ` (${cmd.supplierName})` : ""}`, jumlah: totalSpent, supplier: cmd.supplierName || "", sumber: "laci" });
+              const effSumber = DOMPET_KUNCI.indexOf(cmd.sumber) >= 0 ? cmd.sumber : "laci";
+              kasRes = await addKasEntry({ type: "keluar", kategori: "Belanja Produk (Stok)", keterangan: `Belanja nota AI${cmd.supplierName ? ` (${cmd.supplierName})` : ""}`, jumlah: totalSpent, supplier: cmd.supplierName || "", sumber: effSumber });
             }
             // Lightweight delta undo payload (never store all 230 full products inside log!)
             return { kind: "purchase_stock", createdProductIds, updatedItems, dateStr, recordIds: newRecords.map((r) => r.id), kasRes, createdCount, updatedCount };
@@ -19209,6 +19872,143 @@ function KasirAWStore() {
             await saveCatatan({ id: null, area: cmd.area || "Umum", text: cmd.text || "", priority: "sedang" });
             return { kind: "note" };
           }
+          if (cmd.type === "record_piutang") {
+            const nameTrim = String(cmd.customerName || "").trim();
+            if (!nameTrim) throw new Error("Nama pelanggan kasbon belum diisi.");
+            const matchedCust = (customers || []).find((c) => c && c.nama && c.nama.trim().toLowerCase() === nameTrim.toLowerCase());
+            const itemsRaw = Array.isArray(cmd.items) ? cmd.items.filter((it) => it && it.product) : [];
+            const itemLines = itemsRaw.map((it) => ({
+              id: it.product.id,
+              name: it.product.name,
+              price: Math.max(0, Number(it.product.price) || 0),
+              hpp: Math.max(0, Number(it.product.hpp) || 0),
+              qty: Math.max(1, Math.round(Number(it.qty) || 1)),
+            }));
+            const itemsTotal = itemLines.reduce((s, it) => s + it.price * it.qty, 0);
+            const total = Math.max(0, Math.round(Number(cmd.amount) || itemsTotal));
+            if (total <= 0) throw new Error("Nominal kasbon harus lebih dari Rp 0.");
+            const entry = {
+              id: uid(),
+              time: new Date().toISOString(),
+              name: matchedCust ? matchedCust.nama : nameTrim,
+              items: itemLines,
+              subtotal: total,
+              discountType: "none",
+              discountValue: 0,
+              discountAmount: 0,
+              total,
+              paid: false,
+              paidAt: null,
+              kasir: shiftActive ? (shiftActive.kasir || null) : null,
+              customerId: matchedCust ? matchedCust.id : null,
+              customerPhone: matchedCust ? matchedCust.noHp : "",
+              catatanManual: itemLines.length === 0,
+              note: cmd.note || "",
+            };
+            const deltas = itemLines.map((it) => ({ id: it.id, delta: it.qty }));
+            if (deltas.length) await adjustStockByDeltas(deltas);
+            await savePiutang([...(piutangList || []), entry]);
+            return { kind: "record_piutang", entryId: entry.id, deltas, total, customerName: entry.name };
+          }
+          if (cmd.type === "pay_piutang") {
+            const nameQ = String(cmd.customerName || "").trim().toLowerCase();
+            if (!nameQ) throw new Error("Nama pelanggan belum diisi.");
+            const unpaid = (piutangList || []).filter((p) => !p.paid);
+            const matchedCust = (customers || []).find((c) => c && c.nama && c.nama.trim().toLowerCase().includes(nameQ));
+            const entries = unpaid.filter((p) => {
+              if (matchedCust && p.customerId === matchedCust.id) return true;
+              return String(p.name || "").trim().toLowerCase().includes(nameQ);
+            });
+            if (!entries.length) throw new Error(`Tidak ada kasbon belum lunas atas nama "${cmd.customerName}".`);
+            const sisaTotal = entries.reduce((s, e) => s + Math.max(0, (Number(e.total) || 0) - (e.pembayaran || []).reduce((s2, x) => s2 + (Number(x.jumlah) || 0), 0)), 0);
+            const reqAmount = Math.round(Number(cmd.amount) || 0);
+            const payAmt = reqAmount > 0 ? Math.min(reqAmount, sisaTotal) : sisaTotal;
+            const plan = computePiutangFifoPlan(entries, payAmt);
+            if (plan.totalDipakai <= 0 || plan.allocations.length === 0) throw new Error("Tidak ada nominal pembayaran yang bisa diproses.");
+            const effMetode = normalizePiutangPaymentMethod(cmd.paymentMethod || "tunai");
+            const dateStr = todayStr();
+            const waktuBayar = new Date().toISOString();
+            const transaksiBaru = [];
+            const updatesByEntryId = {};
+            const entryMap = new Map(entries.map((e) => [e.id, e]));
+            const prevEntries = entries.map((e) => JSON.parse(JSON.stringify(e)));
+            for (const alloc of plan.allocations) {
+              const entry = entryMap.get(alloc.entryId);
+              if (!entry) continue;
+              const totalHppEntry = (entry.items || []).reduce((s, i) => s + (i.hpp || 0) * i.qty, 0);
+              const ratio = entry.total > 0 ? alloc.bayar / entry.total : 0;
+              const items = alloc.isPureFullPayment ? entry.items : [{ id: null, name: `Cicilan Piutang — ${entry.name}`, price: alloc.bayar, qty: 1, hpp: totalHppEntry * ratio }];
+              transaksiBaru.push({ id: uid(), time: waktuBayar, items, total: alloc.bayar, cash: alloc.bayar, change: 0, metodeBayar: effMetode, piutangId: entry.id });
+              updatesByEntryId[entry.id] = { pembayaranBaru: [...(entry.pembayaran || []), { id: uid(), tanggal: waktuBayar, jumlah: alloc.bayar }], isLunasPenuh: alloc.isLunasPenuh };
+            }
+            const key = `transaksi:${dateStr}`;
+            let existing = [];
+            try { const res = await window.storage.get(key); existing = res ? JSON.parse(res.value) : []; } catch (e) { existing = []; }
+            await window.storage.set(key, JSON.stringify([...existing, ...transaksiBaru]));
+            const totalBayar = transaksiBaru.reduce((s, t) => s + t.total, 0);
+            await updateDompet(dompetDariPenjualan(effMetode, totalBayar));
+            const newList = (piutangList || []).map((p) => {
+              const upd = updatesByEntryId[p.id];
+              return upd ? { ...p, pembayaran: upd.pembayaranBaru, paid: upd.isLunasPenuh, paidAt: upd.isLunasPenuh ? waktuBayar : null } : p;
+            });
+            await savePiutang(newList);
+            loadTodayTx();
+            return {
+              kind: "pay_piutang",
+              dateStr,
+              txIds: transaksiBaru.map((t) => t.id),
+              effMetode,
+              totalBayar,
+              remainingAfter: plan.remainingAfter,
+              prevEntries,
+              customerName: entries[0].name,
+            };
+          }
+          if (cmd.type === "adjust_stock" && cmd.product) {
+            const prod = products.find((p) => p.id === cmd.product.id) || cmd.product;
+            const prevStock = Number(prod.stock) || 0;
+            const hasTarget = cmd.targetStock !== null && cmd.targetStock !== undefined && cmd.targetStock !== "";
+            const nextStock = hasTarget
+              ? Math.max(0, Math.round(Number(cmd.targetStock)))
+              : Math.max(0, Math.round(prevStock + (Number(cmd.stockDelta) || 0)));
+            const delta = nextStock - prevStock;
+            const isLoss = delta < 0 && (cmd.isLoss === true || (cmd.isLoss !== false && awDetectShrinkageReason(cmd.note || "")));
+            const hppLoss = isLoss ? Math.round(Math.abs(delta) * (Number(prod.hpp) || 0)) : 0;
+            await saveProducts(products.map((p) => (p.id === prod.id ? { ...p, stock: nextStock } : p)));
+            let susutId = null;
+            let susutDate = null;
+            if (isLoss && Math.abs(delta) > 0) {
+              susutId = uid();
+              susutDate = todayStr();
+              const sKey = `susut-stok:${susutDate}`;
+              const sr = await window.storage.get(sKey).catch(() => null);
+              const sArr = sr && sr.value ? JSON.parse(sr.value) : [];
+              sArr.push({
+                id: susutId,
+                time: new Date().toISOString(),
+                productId: prod.id,
+                name: prod.name,
+                qty: Math.abs(delta),
+                hpp: Number(prod.hpp) || 0,
+                hppLoss,
+                note: cmd.note || "Barang rusak / susut",
+              });
+              await window.storage.set(sKey, JSON.stringify(sArr));
+            }
+            if (delta !== 0) {
+              logStokMutasi([{
+                id: uid(),
+                refId: `ai:${uid()}`,
+                waktu: new Date().toISOString(),
+                produkId: prod.id,
+                jenis: delta > 0 ? "masuk" : "keluar",
+                delta: Math.abs(delta),
+                sumber: isLoss ? "Susut / Rusak" : "Koreksi AI",
+                keterangan: cmd.note || (isLoss ? "Barang rusak / susut lewat AI" : "Stok opname lewat AI"),
+              }]);
+            }
+            return { kind: "adjust_stock", productId: prod.id, prevStock, nextStock, delta, isLoss, hppLoss, susutId, susutDate };
+          }
           if (cmd.type === "delete_tx") {
             setShowTodayHistory(true);
             return { message: "Riwayat Transaksi dibuka. Silakan pilih transaksi yang ingin dihapus dengan izin Bos." };
@@ -19236,7 +20036,7 @@ function KasirAWStore() {
             const arr = res ? JSON.parse(res.value) : [];
             await window.storage.set(key, JSON.stringify(arr.filter((x) => x.id !== u.entryId)));
             if (Array.isArray(u.deltas) && u.deltas.length) {
-              await adjustStockByDeltas(u.deltas);
+              await adjustStockByDeltas(u.deltas.map((d) => ({ id: d.id, delta: -(Number(d.delta) || 0) })));
             }
             loadTodayTx();
           } else if (u.kind === "wallet_tx" && u.tx) {
@@ -19283,6 +20083,45 @@ function KasirAWStore() {
             await saveProducts(products.filter((p) => p.id !== u.productId));
           } else if (u.kind === "update_price" && u.productId) {
             await saveProducts(products.map((p) => (p.id === u.productId ? { ...p, price: u.prevPrice, hpp: u.prevHpp } : p)));
+          } else if (u.kind === "record_piutang" && u.entryId) {
+            await savePiutang((piutangList || []).filter((p) => p.id !== u.entryId));
+            if (Array.isArray(u.deltas) && u.deltas.length) {
+              await adjustStockByDeltas(u.deltas.map((d) => ({ id: d.id, delta: -(Number(d.delta) || 0) })));
+            }
+          } else if (u.kind === "pay_piutang" && u.dateStr && Array.isArray(u.prevEntries)) {
+            const idSet = new Set(u.txIds || []);
+            const key = `transaksi:${u.dateStr}`;
+            const res = await window.storage.get(key).catch(() => null);
+            const arr = res ? JSON.parse(res.value) : [];
+            await window.storage.set(key, JSON.stringify(arr.filter((t) => !idSet.has(t.id))));
+            if (u.totalBayar > 0) {
+              await updateDompet(dompetDariPenjualan(u.effMetode || "tunai", -Math.abs(u.totalBayar)));
+            }
+            const prevMap = new Map(u.prevEntries.map((e) => [e.id, e]));
+            await savePiutang((piutangList || []).map((p) => (prevMap.has(p.id) ? prevMap.get(p.id) : p)));
+            loadTodayTx();
+          } else if (u.kind === "adjust_stock" && u.productId) {
+            await saveProducts(products.map((p) => (p.id === u.productId ? { ...p, stock: u.prevStock } : p)));
+            if (u.susutId && u.susutDate) {
+              const sKey = `susut-stok:${u.susutDate}`;
+              const sr = await window.storage.get(sKey).catch(() => null);
+              if (sr && sr.value) {
+                const kept = JSON.parse(sr.value).filter((x) => x.id !== u.susutId);
+                await window.storage.set(sKey, JSON.stringify(kept));
+              }
+            }
+            if (u.delta) {
+              logStokMutasi([{
+                id: uid(),
+                refId: `ai-undo:${uid()}`,
+                waktu: new Date().toISOString(),
+                produkId: u.productId,
+                jenis: u.delta > 0 ? "keluar" : "masuk",
+                delta: Math.abs(u.delta),
+                sumber: "Batal Koreksi AI",
+                keterangan: "Undo koreksi stok",
+              }]);
+            }
           }
         },
         scanAiDuplicates: async () => {
@@ -19490,6 +20329,110 @@ function KasirAWStore() {
             ok: true,
             message: `Berhasil! ${plan.dupKasItems.length} kas ganda (${rupiah(scanResult.dupKasAmount || 0)}), ${plan.dupMirrorIds.length} mirror Keuangan, dan ${plan.dupHppItems.length} baris HPP ganda dibersihkan. Log diperingan!`,
           };
+        },
+        getManagerSnapshot: async () => {
+          const endStr = todayStr();
+          const dStart = new Date(endStr + "T12:00:00");
+          dStart.setDate(dStart.getDate() - 29);
+          const startStr = `${dStart.getFullYear()}-${String(dStart.getMonth() + 1).padStart(2, "0")}-${String(dStart.getDate()).padStart(2, "0")}`;
+          const [sales30, kas30, pribadi30, susut30, extDebtRes] = await Promise.all([
+            fetchSalesForRange(startStr, endStr).catch(() => []),
+            fetchKasForRange(startStr, endStr).catch(() => []),
+            fetchPribadiForRange(startStr, endStr).catch(() => []),
+            fetchSusutForRange(startStr, endStr).catch(() => []),
+            window.storage.get("aw-manager-debts").catch(() => null),
+          ]);
+          const externalDebts = extDebtRes && extDebtRes.value ? JSON.parse(extDebtRes.value) : [];
+          const summary30 = computeSalesAndJasaSummary(sales30 || [], kas30 || []);
+          const omzet30 = (summary30.omzetBarang || 0) + (summary30.profitJasaCart || 0);
+          const hpp30 = summary30.hppBarang || 0;
+          const nonPnlOut = ["Belanja Produk (Stok)", "Bayar Konsinyasi (Titipan)", KATEGORI_UTANG_USAHA_POKOK, KAT_MUT_TARIK, KAT_MUT_DEPOSIT, KAT_MUT_KANTONG_KE, KAT_KOREKSI_KELUAR];
+          const beban30 = (kas30 || []).filter((e) => e && e.type === "keluar" && e.kategori !== KATEGORI_PRIVE_OWNER && e.kategori !== "Modal Servis" && !nonPnlOut.includes(e.kategori)).reduce((s, e) => s + (Number(e.jumlah) || 0), 0);
+          const modalServis30 = (kas30 || []).filter((e) => e && e.type === "keluar" && e.kategori === "Modal Servis").reduce((s, e) => s + (Number(e.jumlah) || 0), 0);
+          const notaServis30 = (kas30 || []).filter((e) => e && e.type === "masuk" && e.kategori === "Nota Servis").reduce((s, e) => s + (Number(e.jumlah) || 0), 0);
+          const susutHpp30 = (susut30 || []).reduce((s, e) => s + (Number(e.hppLoss) || 0), 0);
+          const hppPrive30 = (pribadi30 || []).reduce((s, e) => s + (Number(e.totalHpp) || 0), 0);
+          const hargaJualPrive30 = (pribadi30 || []).reduce((s, e) => s + (Number(e.totalHargaJual) || 0), 0);
+          const tarikPemilik30 = (kas30 || []).filter((e) => e && e.type === "keluar" && e.kategori === KATEGORI_PRIVE_OWNER).reduce((s, e) => s + (Number(e.jumlah) || 0), 0);
+          const totalPendapatan30 = omzet30 + notaServis30;
+          const labaBersih30 = totalPendapatan30 - (hpp30 + modalServis30) - beban30 - susutHpp30;
+          const activeDays = Math.max(1, new Set((sales30 || []).map((t) => String(t.time || "").slice(0, 10)).filter(Boolean)).size);
+          const avgDailyOutflow = Math.round((kas30 || []).filter((e) => e && e.type === "keluar").reduce((s, e) => s + (Number(e.jumlah) || 0), 0) / Math.max(7, activeDays));
+          const incWallets = (aiWallets || []).filter((w) => w && w.includeInTotal !== false);
+          const walletTotal = incWallets.reduce((s, w) => s + (Number(w.total) || 0), 0);
+          const fallbackDompetTotal = dompetTotal(dompetCache);
+          const totalCash = incWallets.length ? walletTotal : fallbackDompetTotal;
+          const consignmentDebt = (suppliers || []).reduce((s, sp) => s + (Number(sp.saldoKonsinyasi) || 0), 0);
+          const supplierDebt = (utangUsahaList || []).reduce((s, e) => s + sisaUtangUsaha(e), 0);
+          const piutangAktif = (piutangList || []).filter((p) => !p.paid).reduce((s, p) => s + Math.max(0, (Number(p.total) || 0) - (p.pembayaran || []).reduce((s2, x) => s2 + (Number(x.jumlah) || 0), 0)), 0);
+          const externalDebtTotal = (Array.isArray(externalDebts) ? externalDebts : []).reduce((s, d) => s + Math.max(0, Number(d.remaining) || 0), 0);
+          const nearTermExternalDebt = (Array.isArray(externalDebts) ? externalDebts : []).filter((d) => d && d.nearTerm).reduce((s, d) => s + Math.max(0, Number(d.remaining) || 0), 0);
+          const qtyByProd = {};
+          (sales30 || []).forEach((t) => {
+            (t.items || []).forEach((it) => {
+              if (!it || !it.id) return;
+              qtyByProd[it.id] = (qtyByProd[it.id] || 0) + (Number(it.qty) || 0);
+            });
+          });
+          const radarProducts = (products || []).map((p) => ({
+            id: p.id, name: p.name, stock: Number(p.stock) || 0, hpp: Number(p.hpp) || 0, price: Number(p.price) || 0,
+            trackStock: p.trackStock !== false, stokMinimal: p.stokMinimal, qtySoldPeriod: qtyByProd[p.id] || 0, periodDays: 30,
+          }));
+          const stockValueTotal = (products || []).reduce((s, p) => s + Math.max(0, Number(p.stock) || 0) * Math.max(0, Number(p.hpp) || 0), 0);
+          return {
+            storeName: namaToko || "AW Store",
+            periodLabel: "30 Hari Terakhir",
+            totalCash,
+            stockValueTotal,
+            consignmentDebt,
+            supplierDebt,
+            piutangAktif,
+            externalDebtTotal,
+            nearTermExternalDebt,
+            externalDebts: Array.isArray(externalDebts) ? externalDebts : [],
+            omzet30,
+            hpp30,
+            beban30,
+            susutHpp30,
+            susutCount30: (susut30 || []).length,
+            hppPrive30,
+            hargaJualPrive30,
+            tarikPemilik30,
+            labaBersih30,
+            avgDailyOutflow,
+            radarProducts,
+            activeDays,
+          };
+        },
+        saveExternalDebts: async (debts) => {
+          await window.storage.set("aw-manager-debts", JSON.stringify(Array.isArray(debts) ? debts : []));
+          return { ok: true };
+        },
+        recordExternalDebtPayment: async ({ debtId, debtName, amount, deductCash, pocket }) => {
+          const payAmt = Math.max(0, Math.round(Number(amount) || 0));
+          if (payAmt <= 0) throw new Error("Nominal cicilan harus lebih dari Rp 0.");
+          const res = await window.storage.get("aw-manager-debts").catch(() => null);
+          const list = res && res.value ? JSON.parse(res.value) : [];
+          const next = list.map((d) => {
+            if (d.id !== debtId) return d;
+            const prevRem = Math.max(0, Number(d.remaining) || 0);
+            const applied = Math.min(prevRem, payAmt);
+            const history = [...(d.history || []), { id: uid(), time: new Date().toISOString(), amount: applied }];
+            return { ...d, remaining: Math.max(0, prevRem - applied), history };
+          });
+          await window.storage.set("aw-manager-debts", JSON.stringify(next));
+          let kasRes = null;
+          if (deductCash) {
+            kasRes = await addKasEntry({
+              type: "keluar",
+              kategori: KATEGORI_PRIVE_OWNER,
+              jumlah: payAmt,
+              sumber: pocket === "saldo" ? "saldo" : "laci",
+              keterangan: `Bayar Utang: ${debtName || "Pinjaman"}`,
+            });
+          }
+          loadKas();
+          return { ok: true, debts: next, kasRes };
         },
       },
     }) : null,
